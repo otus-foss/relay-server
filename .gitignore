@@ -3,3 +3,5 @@
 /coverage.out
 /coverage.html
 *.test
+# Holds the static token for docker-compose.yml.
+.env

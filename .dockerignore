@@ -1,0 +1,21 @@
+# Keep the build context to what the Go build needs, plus the license.
+.git
+.github
+.gitignore
+.golangci.yml
+.goreleaser.yaml
+.dockerignore
+Dockerfile
+docker-compose.yml
+Makefile
+AGENTS.md
+README.md
+bin
+dist
+deploy
+docs
+scripts
+coverage.out
+coverage.html
+**/*_test.go
+**/testdata

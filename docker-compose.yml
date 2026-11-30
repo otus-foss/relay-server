@@ -1,0 +1,48 @@
+# A self-hosted relay with a static token and a Let's Encrypt certificate.
+# Guide: docs/self-hosting.md. Every setting: docs/configuration.md.
+#
+# Before `docker compose up -d`:
+#   1. Point a DNS name at this server and replace relay.example.com below.
+#   2. Open TCP port 443 to the internet. The certificate check needs it.
+#   3. Put a token in a file named .env next to this file:
+#        echo "RELAY_STATIC_TOKENS=$(openssl rand -hex 32)" > .env && chmod 600 .env
+
+services:
+  relay:
+    image: ghcr.io/otus-foss/relay-server:latest
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    environment:
+      RELAY_PUBLIC_NAME: relay.example.com
+      RELAY_ACME: "true"
+      # Optional. Let's Encrypt sends expiry warnings to this address.
+      # RELAY_ACME_EMAIL: you@example.com
+
+      # One shared secret, or a comma separated list. Users enter it in the app.
+      RELAY_AUTH: static
+      RELAY_STATIC_TOKENS: ${RELAY_STATIC_TOKENS:?Set RELAY_STATIC_TOKENS in .env, at least 32 characters}
+
+      # The public addresses of this server, so tunnels cannot loop back to it. Inside a
+      # container the relay cannot see them on its own.
+      # RELAY_SELF_ADDRS: 203.0.113.7,2001:db8::7
+
+      # Anonymous Privacy Pass tokens instead of a shared secret, as the Otus relay runs.
+      # Remove RELAY_AUTH and RELAY_STATIC_TOKENS above, then:
+      # RELAY_AUTH: privacypass
+      # RELAY_KEY_MIRROR: https://raw.githubusercontent.com/example/relay-keys/main/relay.example.com.json
+    volumes:
+      # Certificates, issuer keys and spent tokens.
+      - relay-data:/var/lib/otus-relay
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+volumes:
+  relay-data:
