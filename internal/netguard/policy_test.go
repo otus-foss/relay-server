@@ -358,3 +358,31 @@ func TestHostAddrsRun(t *testing.T) {
 		t.Error("not refreshed")
 	}
 }
+
+func TestHostAddrsRunRefreshesAtOnce(t *testing.T) {
+	refreshed := make(chan struct{}, 1)
+	h := NewHostAddrs(func() ([]netip.Addr, error) {
+		select {
+		case refreshed <- struct{}{}:
+		default:
+		}
+		return []netip.Addr{netip.MustParseAddr("8.8.4.4")}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		// A zero interval takes the default; the first refresh does not wait for it.
+		h.Run(ctx, 0)
+		close(done)
+	}()
+	select {
+	case <-refreshed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no refresh at start")
+	}
+	cancel()
+	<-done
+	if !h.Contains(netip.MustParseAddr("8.8.4.4")) {
+		t.Error("not refreshed")
+	}
+}

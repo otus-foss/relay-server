@@ -40,8 +40,19 @@ func (h *HostAddrs) Refresh() error {
 	return nil
 }
 
-// Run refreshes every interval until ctx is done. Errors keep the previous snapshot.
+// DefaultHostRefresh is the refresh interval Run uses when given none.
+const DefaultHostRefresh = time.Minute
+
+// Run refreshes every interval (DefaultHostRefresh if interval is not positive) until ctx is
+// done. If no Refresh has succeeded yet, it refreshes once right away. Errors keep the previous
+// snapshot.
 func (h *HostAddrs) Run(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultHostRefresh
+	}
+	if h.set.Load() == nil {
+		_ = h.Refresh()
+	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
