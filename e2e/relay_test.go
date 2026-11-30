@@ -211,6 +211,28 @@ func TestDestinationRules(t *testing.T) {
 	}
 }
 
+// TestCleanClose checks that tunnels of the reference client end as "done": client.Get waits for
+// the relay's close_notify instead of leaving the image host's last bytes unread, which made
+// the relay's half-close fail on a reset.
+func TestCleanClose(t *testing.T) {
+	t.Parallel()
+	up := newUpstream(t)
+	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken), up.port)
+	c := r.client(t, up)
+	ctx := testContext(t)
+	const n = 20
+	for i := range n {
+		res, err := c.Get(ctx, client.BearerAuthorization(staticToken), "https://127.0.0.1/small.png", 1<<20)
+		if err != nil || res.Status != http.StatusOK || res.Bytes != int64(len(smallImage)) {
+			t.Fatalf("Get %d: %+v, %v", i, res, err)
+		}
+	}
+	waitFor(t, "every tunnel to close", func() bool { return r.closed("done")+r.closed("error") == n })
+	if done := r.closed("done"); done != n {
+		t.Errorf("%d of %d tunnels closed as done, %d as error", done, n, r.closed("error"))
+	}
+}
+
 func TestTunnelNeedsTLS(t *testing.T) {
 	t.Parallel()
 	up := newUpstream(t)
