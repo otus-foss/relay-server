@@ -246,6 +246,10 @@ func TestDirectoryRequestURIs(t *testing.T) {
 		{"", "/v1/token-batch", false},
 		{"/token-request", "//evil.example/batch", false},
 		{"/token-request", "@evil.example/batch", false},
+		{"/token-request", `/\evil.example/batch`, true}, // a path on the relay, however odd
+		{"https://example.com/token-request", "/v1/token-batch", false},
+		{"/token-request", "/v1/token-batch#frag", true},
+		{"/%zz", "/v1/token-batch", false},
 	}
 	for _, tc := range cases {
 		d := served
@@ -263,10 +267,155 @@ func TestDirectoryRequestURIs(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, _, err = c.Directory(context.Background())
+		got, _, err := c.Directory(context.Background())
 		srv.Close()
 		if (err == nil) != tc.ok {
 			t.Errorf("issuer %q batch %q: %v", tc.issuer, tc.batch, err)
 		}
+		if err == nil {
+			for _, u := range []string{got.IssuerRequestURI, got.BatchRequestURI} {
+				if u != "" && !strings.HasPrefix(u, "https://"+relayName+"/") {
+					t.Errorf("issuer %q batch %q: resolved to %q", tc.issuer, tc.batch, u)
+				}
+			}
+		}
 	}
+	if u, err := resolveRelayURI("https://"+relayName+privacypass.DirectoryPath, "/a/../token-request?x=1#f"); err != nil ||
+		u != "https://"+relayName+"/token-request?x=1" {
+		t.Fatalf("resolved %q, %v", u, err)
+	}
+}
+
+// directoryServer serves body as the issuer directory and passes everything else to next.
+func directoryServer(t *testing.T, body []byte, next http.Handler) *Client {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == privacypass.DirectoryPath {
+			_, _ = w.Write(body)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+	c, err := New(Config{RelayAddr: srv.Listener.Addr().String(), RelayName: relayName, RootCAs: pool})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestDirectoryTooManyKeys(t *testing.T) {
+	relay := newFakeRelay(t, nil)
+	var d privacypass.Directory
+	if err := json.Unmarshal(relay.iss.DirectoryJSON(), &d); err != nil {
+		t.Fatal(err)
+	}
+	key := d.TokenKeys[0]
+	for _, n := range []int{privacypass.MaxPublished, privacypass.MaxPublished + 1} {
+		d.TokenKeys = nil
+		for range n {
+			d.TokenKeys = append(d.TokenKeys, key)
+		}
+		body, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = directoryServer(t, body, relay.iss.Handler()).Directory(context.Background())
+		if (err == nil) != (n <= privacypass.MaxPublished) {
+			t.Fatalf("%d keys: %v", n, err)
+		}
+	}
+}
+
+// Without otus-batch-request-uri the client fetches one token per request at issuer-request-uri.
+func TestFetchTokensWithoutBatch(t *testing.T) {
+	relay := newFakeRelay(t, nil)
+	var d privacypass.Directory
+	if err := json.Unmarshal(relay.iss.DirectoryJSON(), &d); err != nil {
+		t.Fatal(err)
+	}
+	d.BatchRequestURI = ""
+	body, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var single, batch atomic.Int32
+	issuer := relay.iss.Handler()
+	c := directoryServer(t, body, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case privacypass.TokenRequestPath:
+			single.Add(1)
+		case privacypass.BatchPath:
+			batch.Add(1)
+		}
+		issuer.ServeHTTP(w, r)
+	}))
+	toks, err := c.FetchTokens(context.Background(), 3)
+	if err != nil || len(toks) != 3 {
+		t.Fatalf("%d tokens: %v", len(toks), err)
+	}
+	if single.Load() != 3 || batch.Load() != 0 {
+		t.Fatalf("%d single, %d batch requests", single.Load(), batch.Load())
+	}
+	for _, tok := range toks {
+		if err := relay.iss.Authenticate(context.Background(), tok.AuthorizationValue()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Cancelling a context without a deadline unblocks Tunnel and Get while they wait for a reply.
+func TestCancelWithoutDeadline(t *testing.T) {
+	release := make(chan struct{})
+	hang := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	hang.TLS = &tls.Config{NextProtos: []string{"http/1.1"}}
+	hang.StartTLS()
+	t.Cleanup(hang.Close)
+	t.Cleanup(func() { close(release) }) // runs first: lets the handlers return before Close waits for them
+	pool := x509.NewCertPool()
+	pool.AddCert(hang.Certificate())
+	cfg := Config{
+		RelayAddr: hang.Listener.Addr().String(),
+		RelayName: relayName,
+		RootCAs:   pool,
+		TargetTLS: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+	}
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	within := func(name string, f func(context.Context) error) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(100*time.Millisecond, cancel)
+		done := make(chan error, 1)
+		go func() { done <- f(ctx) }()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: not unblocked by cancel", name)
+		}
+	}
+	// The relay never answers the CONNECT.
+	within("Tunnel", func(ctx context.Context) error {
+		_, err := c.Tunnel(ctx, "", "example.com:443")
+		return err
+	})
+	// A relay that connects, to an image host that never answers the GET.
+	relay := newFakeRelay(t, nil)
+	toks, err := relay.client(t).FetchTokens(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := relay.client(t)
+	rc.cfg.TargetTLS = cfg.TargetTLS
+	within("Get", func(ctx context.Context) error {
+		_, err := rc.Get(ctx, toks[0].AuthorizationValue(), hang.URL+"/img.png", 1<<20)
+		return err
+	})
 }

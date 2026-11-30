@@ -115,8 +115,11 @@ type StatusError struct {
 
 func (e *StatusError) Error() string { return "client: relay answered " + strconv.Itoa(e.Code) }
 
-func (c *Client) do(ctx context.Context, method, path, ctype string, body []byte, hdr http.Header) ([]byte, error) {
-	u := "https://" + c.cfg.RelayName + path
+// relayURL returns https://<RelayName><path> for a fixed endpoint path.
+func (c *Client) relayURL(path string) string { return "https://" + c.cfg.RelayName + path }
+
+// do sends one request to u, which must be on the relay (relayURL or resolveRelayURI).
+func (c *Client) do(ctx context.Context, method, u, ctype string, body []byte, hdr http.Header) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, method, u, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -147,9 +150,11 @@ func (c *Client) do(ctx context.Context, method, path, ctype string, body []byte
 
 // Directory fetches the issuer directory and returns it with the key to use now: the first key in
 // the list whose not-before has passed (RFC 9578 section 4). It refuses a directory with more than
-// three keys.
+// three keys. In the returned directory, IssuerRequestURI and BatchRequestURI (when not empty) are
+// absolute https URLs on the relay, resolved against the directory's URL.
 func (c *Client) Directory(ctx context.Context) (*privacypass.Directory, *privacypass.IssuerKey, error) {
-	b, err := c.do(ctx, http.MethodGet, privacypass.DirectoryPath, "", nil, nil)
+	dirURL := c.relayURL(privacypass.DirectoryPath)
+	b, err := c.do(ctx, http.MethodGet, dirURL, "", nil, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -160,10 +165,16 @@ func (c *Client) Directory(ctx context.Context) (*privacypass.Directory, *privac
 	if len(d.TokenKeys) > privacypass.MaxPublished {
 		return nil, nil, errors.New("client: directory lists more than 3 keys")
 	}
-	// Issuance must go to the relay itself: an absolute or scheme-relative URI could send it
-	// elsewhere. An empty otus-batch-request-uri means the relay has no batch endpoint.
-	if !relayPath(d.IssuerRequestURI) || (d.BatchRequestURI != "" && !relayPath(d.BatchRequestURI)) {
-		return nil, nil, errors.New("client: directory request URIs must be paths on the relay")
+	// Issuance must go to the relay itself. An empty otus-batch-request-uri means the relay has
+	// no batch endpoint.
+	errURI := errors.New("client: directory request URIs must be paths on the relay")
+	if d.IssuerRequestURI, err = resolveRelayURI(dirURL, d.IssuerRequestURI); err != nil {
+		return nil, nil, errURI
+	}
+	if d.BatchRequestURI != "" {
+		if d.BatchRequestURI, err = resolveRelayURI(dirURL, d.BatchRequestURI); err != nil {
+			return nil, nil, errURI
+		}
 	}
 	now := c.cfg.Now().Unix()
 	for _, k := range d.TokenKeys {
@@ -179,15 +190,41 @@ func (c *Client) Directory(ctx context.Context) (*privacypass.Directory, *privac
 	return nil, nil, errors.New("client: directory has no usable key")
 }
 
-// relayPath reports whether p is an absolute path on the relay: it starts with one "/".
-func relayPath(p string) bool {
-	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
+// resolveRelayURI resolves an issuance URI from the directory against the directory's URL base
+// (https://<relay>/.well-known/private-token-issuer-directory) and returns the absolute URL. The
+// URI must be an absolute path (one leading "/"), and the result must have the same scheme and
+// host as base and no user info, so issuance never goes anywhere but the relay.
+func resolveRelayURI(base, ref string) (string, error) {
+	if !strings.HasPrefix(ref, "/") || strings.HasPrefix(ref, "//") {
+		return "", errors.New("not an absolute path")
+	}
+	b, err := url.Parse(base)
+	if err != nil {
+		return "", err
+	}
+	r, err := url.Parse(ref)
+	if err != nil {
+		return "", err
+	}
+	u := b.ResolveReference(r)
+	if u.Scheme != b.Scheme || u.Host != b.Host || u.User != nil || u.Opaque != "" {
+		return "", errors.New("not on the relay")
+	}
+	u.Fragment = ""
+	return u.String(), nil
+}
+
+// cancelOnDone makes I/O on conn fail as soon as ctx ends, also when ctx has no deadline: it sets
+// a deadline in the past. The returned stop function stops that and reports false when it already
+// happened, in which case the caller must treat ctx as done.
+func cancelOnDone(ctx context.Context, conn net.Conn) (stop func() bool) {
+	return context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
 }
 
 // powHeader fetches a proof-of-work challenge and solves it. It returns nil when proof of work is
 // off.
 func (c *Client) powHeader(ctx context.Context) (http.Header, error) {
-	b, err := c.do(ctx, http.MethodGet, privacypass.PoWPath, "", nil, nil)
+	b, err := c.do(ctx, http.MethodGet, c.relayURL(privacypass.PoWPath), "", nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +330,7 @@ func BearerAuthorization(secret string) string { return "Bearer " + secret }
 // with the Proxy-Authorization value authorization (a token's AuthorizationValue, or
 // BearerAuthorization, or "" for none). After a 200 the returned connection is the tunnel. Any
 // other status is a *StatusError.
-func (c *Client) Tunnel(ctx context.Context, authorization, target string) (net.Conn, error) {
+func (c *Client) Tunnel(ctx context.Context, authorization, target string) (_ net.Conn, err error) {
 	raw, err := c.cfg.Dialer.DialContext(ctx, "tcp", c.cfg.RelayAddr)
 	if err != nil {
 		return nil, err
@@ -302,11 +339,16 @@ func (c *Client) Tunnel(ctx context.Context, authorization, target string) (net.
 	defer func() {
 		if !ok {
 			_ = raw.Close()
+			// A deadline set by cancelOnDone shows up as a timeout; report why.
+			if ctx.Err() != nil {
+				err = context.Cause(ctx)
+			}
 		}
 	}()
 	if dl, has := ctx.Deadline(); has {
 		_ = raw.SetDeadline(dl)
 	}
+	stop := cancelOnDone(ctx, raw)
 	conn := tls.Client(raw, c.relayTLS())
 	if err := conn.HandshakeContext(ctx); err != nil {
 		return nil, err
@@ -328,6 +370,10 @@ func (c *Client) Tunnel(ctx context.Context, authorization, target string) (net.
 	if res.StatusCode != http.StatusOK {
 		_ = res.Body.Close()
 		return nil, &StatusError{Code: res.StatusCode, RetryAfter: res.Header.Get("Retry-After")}
+	}
+	if !stop() {
+		// ctx ended just now and the deadline may already be in the past.
+		return nil, context.Cause(ctx)
 	}
 	_ = raw.SetDeadline(time.Time{})
 	ok = true
@@ -352,7 +398,7 @@ type Result struct {
 
 // Get opens a tunnel to the host of rawURL (https, port 443), runs TLS with that host inside
 // the tunnel, and fetches rawURL with one GET. It reads at most maxBody bytes of the body.
-func (c *Client) Get(ctx context.Context, authorization, rawURL string, maxBody int64) (*Result, error) {
+func (c *Client) Get(ctx context.Context, authorization, rawURL string, maxBody int64) (_ *Result, err error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
 		return nil, errors.New("client: need an https URL")
@@ -369,6 +415,13 @@ func (c *Client) Get(ctx context.Context, authorization, rawURL string, maxBody 
 	if dl, has := ctx.Deadline(); has {
 		_ = tunnel.SetDeadline(dl)
 	}
+	stop := cancelOnDone(ctx, tunnel)
+	defer func() {
+		stop()
+		if err != nil && ctx.Err() != nil {
+			err = context.Cause(ctx)
+		}
+	}()
 	tcfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if c.cfg.TargetTLS != nil {
 		tcfg = c.cfg.TargetTLS.Clone()
