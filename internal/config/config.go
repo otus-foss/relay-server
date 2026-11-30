@@ -97,6 +97,8 @@ const (
 
 	defaultStateDir         = "/var/lib/otus-relay"
 	defaultKeyDir           = defaultStateDir + "/keys"
+	defaultKeyRotation      = 720 * time.Hour
+	defaultBatchMax         = 100
 	defaultACMEDirectoryURL = "https://acme-v02.api.letsencrypt.org/directory"
 	maxPoWBits              = 32
 	maxBatchMax             = 1000
@@ -143,6 +145,12 @@ type Config struct {
 	PoWBits        int    // 0 turns proof of work off
 	IssuancePerDay int    // tokens per client per 24 hours, 0 is no limit
 	BatchMax       int    // tokens per batch request
+	// UnsafeAllowMissingSpentStore lets the issuer start with a key whose spent-token store is
+	// gone (RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE). Tokens spent under that key work once more.
+	UnsafeAllowMissingSpentStore bool
+	// UnsafeKeyReset lets the issuer delete its keys and start over when none fits the current
+	// time (RELAY_UNSAFE_KEY_RESET). Every token clients hold stops working.
+	UnsafeKeyReset bool
 
 	// Tunnel limits.
 	MaxTunnelBytes      int64
@@ -228,13 +236,16 @@ func Load(getenv func(string) string) (*Config, error) {
 	c.StaticTokens = l.staticTokens(c.HasAuth(AuthStatic))
 
 	c.KeyDir = KeyDirFromEnv(l.getenv)
-	c.KeyRotation = l.duration("RELAY_KEY_ROTATION", 720*time.Hour, MinKeyRotation)
+	c.KeyRotation = l.keyRotation()
 	c.KeyMirror = l.httpsURL("RELAY_KEY_MIRROR", "")
 	c.SpentMax = l.integer("RELAY_SPENT_MAX", 50_000_000, 1, maxInt)
 	c.PoWBits = l.integer("RELAY_POW_BITS", 22, 0, maxPoWBits)
 	c.IssuancePerDay = l.integer("RELAY_ISSUANCE_PER_DAY", 5000, 0, maxInt)
-	c.BatchMax = l.integer("RELAY_BATCH_MAX", 100, 1, maxBatchMax)
+	c.BatchMax = l.batchMax()
+	c.UnsafeAllowMissingSpentStore = l.boolean("RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE")
+	c.UnsafeKeyReset = l.boolean("RELAY_UNSAFE_KEY_RESET")
 	l.checkIssuance(c)
+	l.checkKeyRecovery(c)
 
 	c.MaxTunnelBytes = l.integer64("RELAY_MAX_TUNNEL_BYTES", 16<<20, 1, math.MaxInt64)
 	c.TunnelLifetime = l.duration("RELAY_TUNNEL_LIFETIME", 60*time.Second, minDuration)
@@ -299,6 +310,31 @@ func KeyDirFromEnv(getenv func(string) string) string {
 		return v
 	}
 	return defaultKeyDir
+}
+
+// MirrorSettings are the settings `otus-relay keys mirror` needs.
+type MirrorSettings struct {
+	KeyDir      string
+	KeyRotation time.Duration
+	BatchMax    int
+}
+
+// MirrorFromEnv reads RELAY_KEY_DIR, RELAY_KEY_ROTATION and RELAY_BATCH_MAX with getenv and no
+// other variable, with the defaults and rules of Load. `otus-relay keys mirror` uses it instead
+// of Load, so the command works next to a running relay without the rest of its settings, such
+// as a static tokens file that only the service can read. The error joins one *Error per bad
+// variable.
+func MirrorFromEnv(getenv func(string) string) (MirrorSettings, error) {
+	l := &loader{getenv: getenv, bad: map[string]bool{}}
+	m := MirrorSettings{
+		KeyDir:      KeyDirFromEnv(getenv),
+		KeyRotation: l.keyRotation(),
+		BatchMax:    l.batchMax(),
+	}
+	if len(l.errs) > 0 {
+		return MirrorSettings{}, errors.Join(l.errs...)
+	}
+	return m, nil
 }
 
 const (
@@ -405,6 +441,12 @@ func (l *loader) duration(name string, def, lo time.Duration) time.Duration {
 	}
 	return d
 }
+
+func (l *loader) keyRotation() time.Duration {
+	return l.duration("RELAY_KEY_ROTATION", defaultKeyRotation, MinKeyRotation)
+}
+
+func (l *loader) batchMax() int { return l.integer("RELAY_BATCH_MAX", defaultBatchMax, 1, maxBatchMax) }
 
 // oneOf reads a choice from a fixed list, ignoring case.
 func oneOf[T ~string](l *loader, name string, def T, choices ...T) T {
@@ -665,6 +707,31 @@ func (l *loader) checkIssuance(c *Config) {
 		l.warn("RELAY_POW_BITS=0 and RELAY_ISSUANCE_PER_DAY=0: tokens are free and without " +
 			"limit, so anyone who can reach the relay can use it as much as they like. Keep " +
 			"at least one of the two unless only people you trust can reach the relay.")
+	}
+}
+
+// checkKeyRecovery warns about the two settings that let the issuer start after losing state.
+// Both are for one start, to recover from a fault, and should be removed afterwards.
+func (l *loader) checkKeyRecovery(c *Config) {
+	for _, s := range []struct {
+		name string
+		on   bool
+		risk string
+	}{
+		{"RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE", c.UnsafeAllowMissingSpentStore,
+			"a key whose list of spent tokens is missing gets an empty list, so tokens already " +
+				"spent under that key work once more"},
+		{"RELAY_UNSAFE_KEY_RESET", c.UnsafeKeyReset,
+			"if no key fits the current time, the relay deletes its old keys and makes a new " +
+				"one, so every token the apps hold stops working"},
+	} {
+		switch {
+		case !s.on:
+		case !c.HasAuth(AuthPrivacyPass):
+			l.warn(s.name + " is on but has no effect: RELAY_AUTH does not include privacypass.")
+		default:
+			l.warn(s.name + " is on: " + s.risk + ". Remove it again once the relay has started.")
+		}
 	}
 }
 

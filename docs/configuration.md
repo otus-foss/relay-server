@@ -77,17 +77,38 @@ These apply when `RELAY_AUTH` includes `privacypass`.
 
 | Variable | Default | Meaning and rules |
 |---|---|---|
-| `RELAY_KEY_DIR` | `/var/lib/otus-relay/keys` | Where the issuer keys and the lists of spent tokens are kept. Must be writable and must survive restarts. Only one relay may use a directory. `otus-relay keys mirror` reads this variable and no other. |
+| `RELAY_KEY_DIR` | `/var/lib/otus-relay/keys` | Where the issuer keys and the lists of spent tokens are kept. Must be writable and must survive restarts. Only one relay may use a directory. `otus-relay keys mirror` reads this variable, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`, and no other. |
 | `RELAY_KEY_ROTATION` | `720h` (30 days) | How long a key issues tokens. At least `72h`, because a new key is published 48 hours before it is used. |
 | `RELAY_KEY_MIRROR` | none | The `https://` URL where you publish your key list a second time, without a user name or password. For information: the relay never fetches it. See [the key mirror](self-hosting.md#the-key-mirror). |
 | `RELAY_SPENT_MAX` | `50000000` | The most spent tokens the relay records per key. At least 1. A key that reaches the limit cannot accept more tokens until it retires. |
 | `RELAY_POW_BITS` | `22` | Proof-of-work difficulty for issuance, 0 to 32. `0` turns proof of work off. |
 | `RELAY_ISSUANCE_PER_DAY` | `5000` | Tokens one client may get per rolling 24 hours. `0` means no limit, for private relays. |
 | `RELAY_BATCH_MAX` | `100` | The most tokens in one batch request, 1 to 1000. |
+| `RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE` | `false` | Start although a key's list of spent tokens is missing, with an empty list. Tokens already spent under that key then work once more. Gives a warning. See [Recovering the issuer](#recovering-the-issuer). |
+| `RELAY_UNSAFE_KEY_RESET` | `false` | Start over when no key fits the current time: delete the old keys and make a new one. Every token the apps hold stops working. Gives a warning. See [Recovering the issuer](#recovering-the-issuer). |
 
 With `RELAY_POW_BITS=0` and `RELAY_ISSUANCE_PER_DAY=0` together, tokens are free and without
 limit: anyone who can reach the relay can use it as much as they like. The relay gives a warning.
 Keep at least one of the two unless only people you trust can reach the relay.
+
+### Recovering the issuer
+
+The relay refuses to start, rather than lose state without a word, in two cases. Set the matching
+variable for one start, then remove it again:
+
+- **A key file without its list of spent tokens.** The list sits next to the key in
+  `RELAY_KEY_DIR`. If it was lost, for example in a partial restore from a backup, the relay
+  cannot tell which tokens were spent. You can delete the key file instead: its tokens stop
+  working and the apps fetch new ones. Or set `RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE=true`:
+  the relay starts with an empty list, and tokens already spent under that key are accepted
+  once more.
+- **No key fits the current time.** Every key has retired, because the relay was down longer
+  than about two rotation periods or the clock jumped forward, or every key starts
+  more than a rotation period ahead, because the clock jumped back. First check the clock: a
+  wrong clock is the usual cause, and fixing it is the whole fix. If the clock is right, set
+  `RELAY_UNSAFE_KEY_RESET=true`. The relay deletes the retired keys, makes a new one that issues
+  at once, and the apps fetch new tokens. If you run a key mirror, publish the new key list right
+  away.
 
 ## Tunnel limits
 

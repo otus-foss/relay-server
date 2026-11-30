@@ -134,86 +134,93 @@ func TestEveryVariable(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := mustLoad(t, env{
-		"RELAY_LISTEN_ADDR":            " [::1]:8443 ",
-		"RELAY_PUBLIC_NAME":            "relay.example.com",
-		"RELAY_TLS_CERT_FILE":          "/etc/otus-relay/tls.crt",
-		"RELAY_TLS_KEY_FILE":           "/etc/otus-relay/tls.key",
-		"RELAY_ACME":                   "false",
-		"RELAY_ACME_EMAIL":             "ops@example.com",
-		"RELAY_ACME_CACHE_DIR":         "/data/acme",
-		"RELAY_ACME_DIRECTORY_URL":     "https://acme-staging-v02.api.letsencrypt.org/directory",
-		"RELAY_UNSAFE_PLAINTEXT":       "0",
-		"RELAY_UNSAFE_PUBLIC_LISTENER": "false",
-		"RELAY_AUTH":                   "Static, privacypass",
-		"RELAY_STATIC_TOKENS":          tokenA + " , " + tokenA,
-		"RELAY_STATIC_TOKENS_FILE":     tokens,
-		"RELAY_ALLOW_UNAUTHENTICATED":  "FALSE",
-		"RELAY_KEY_DIR":                "/data/keys",
-		"RELAY_KEY_ROTATION":           "72h",
-		"RELAY_KEY_MIRROR":             "https://raw.githubusercontent.com/example/keys/main/relay.json",
-		"RELAY_SPENT_MAX":              "1000",
-		"RELAY_POW_BITS":               "0",
-		"RELAY_ISSUANCE_PER_DAY":       "0",
-		"RELAY_BATCH_MAX":              "1000",
-		"RELAY_MAX_TUNNEL_BYTES":       "1048576",
-		"RELAY_TUNNEL_LIFETIME":        "2m",
-		"RELAY_IDLE_TIMEOUT":           "30s",
-		"RELAY_HEADER_TIMEOUT":         "5s",
-		"RELAY_DIAL_TIMEOUT":           "1500ms",
-		"RELAY_MAX_TUNNELS_PER_CLIENT": "4",
-		"RELAY_MAX_DIALS":              "32",
-		"RELAY_MAX_TUNNELS":            "128",
-		"RELAY_SELF_ADDRS":             "203.0.113.7, 2001:db8::1, ::ffff:198.51.100.9",
-		"RELAY_DENY_CIDRS":             "198.51.100.77/24,2001:db8:1::/48,198.51.100.0/24,::ffff:10.0.0.0/104",
-		"RELAY_ALLOW_CIDRS":            "127.0.0.1/32, ::1, 10.1.2.3/16, ::ffff:192.168.7.0/120, fd00:1234::/32",
-		"RELAY_METRICS_ADDR":           "127.0.0.1:9090",
-		"RELAY_METRICS_ALLOW_PUBLIC":   "false",
-		"RELAY_LOG":                    "DEBUG",
-		"RELAY_LOG_FORMAT":             "json",
-		"RELAY_SHUTDOWN_TIMEOUT":       "5s",
+		"RELAY_LISTEN_ADDR":                      " [::1]:8443 ",
+		"RELAY_PUBLIC_NAME":                      "relay.example.com",
+		"RELAY_TLS_CERT_FILE":                    "/etc/otus-relay/tls.crt",
+		"RELAY_TLS_KEY_FILE":                     "/etc/otus-relay/tls.key",
+		"RELAY_ACME":                             "false",
+		"RELAY_ACME_EMAIL":                       "ops@example.com",
+		"RELAY_ACME_CACHE_DIR":                   "/data/acme",
+		"RELAY_ACME_DIRECTORY_URL":               "https://acme-staging-v02.api.letsencrypt.org/directory",
+		"RELAY_UNSAFE_PLAINTEXT":                 "0",
+		"RELAY_UNSAFE_PUBLIC_LISTENER":           "false",
+		"RELAY_AUTH":                             "Static, privacypass",
+		"RELAY_STATIC_TOKENS":                    tokenA + " , " + tokenA,
+		"RELAY_STATIC_TOKENS_FILE":               tokens,
+		"RELAY_ALLOW_UNAUTHENTICATED":            "FALSE",
+		"RELAY_KEY_DIR":                          "/data/keys",
+		"RELAY_KEY_ROTATION":                     "72h",
+		"RELAY_KEY_MIRROR":                       "https://raw.githubusercontent.com/example/keys/main/relay.json",
+		"RELAY_SPENT_MAX":                        "1000",
+		"RELAY_POW_BITS":                         "0",
+		"RELAY_ISSUANCE_PER_DAY":                 "0",
+		"RELAY_BATCH_MAX":                        "1000",
+		"RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE": "true",
+		"RELAY_UNSAFE_KEY_RESET":                 "1",
+		"RELAY_MAX_TUNNEL_BYTES":                 "1048576",
+		"RELAY_TUNNEL_LIFETIME":                  "2m",
+		"RELAY_IDLE_TIMEOUT":                     "30s",
+		"RELAY_HEADER_TIMEOUT":                   "5s",
+		"RELAY_DIAL_TIMEOUT":                     "1500ms",
+		"RELAY_MAX_TUNNELS_PER_CLIENT":           "4",
+		"RELAY_MAX_DIALS":                        "32",
+		"RELAY_MAX_TUNNELS":                      "128",
+		"RELAY_SELF_ADDRS":                       "203.0.113.7, 2001:db8::1, ::ffff:198.51.100.9",
+		"RELAY_DENY_CIDRS":                       "198.51.100.77/24,2001:db8:1::/48,198.51.100.0/24,::ffff:10.0.0.0/104",
+		"RELAY_ALLOW_CIDRS":                      "127.0.0.1/32, ::1, 10.1.2.3/16, ::ffff:192.168.7.0/120, fd00:1234::/32",
+		"RELAY_METRICS_ADDR":                     "127.0.0.1:9090",
+		"RELAY_METRICS_ALLOW_PUBLIC":             "false",
+		"RELAY_LOG":                              "DEBUG",
+		"RELAY_LOG_FORMAT":                       "json",
+		"RELAY_SHUTDOWN_TIMEOUT":                 "5s",
 	})
 	want := &Config{
-		ListenAddr:          "[::1]:8443",
-		PublicName:          "relay.example.com",
-		TLSCertFile:         "/etc/otus-relay/tls.crt",
-		TLSKeyFile:          "/etc/otus-relay/tls.key",
-		ACMEEmail:           "ops@example.com",
-		ACMECacheDir:        "/data/acme",
-		ACMEDirectoryURL:    "https://acme-staging-v02.api.letsencrypt.org/directory",
-		Auth:                []AuthMode{AuthStatic, AuthPrivacyPass},
-		StaticTokens:        []Secret{tokenA, tokenB},
-		KeyDir:              "/data/keys",
-		KeyRotation:         72 * time.Hour,
-		KeyMirror:           "https://raw.githubusercontent.com/example/keys/main/relay.json",
-		SpentMax:            1000,
-		PoWBits:             0,
-		IssuancePerDay:      0,
-		BatchMax:            1000,
-		MaxTunnelBytes:      1 << 20,
-		TunnelLifetime:      2 * time.Minute,
-		IdleTimeout:         30 * time.Second,
-		HeaderTimeout:       5 * time.Second,
-		DialTimeout:         1500 * time.Millisecond,
-		MaxTunnelsPerClient: 4,
-		MaxDials:            32,
-		MaxTunnels:          128,
-		SelfAddrs:           prefixes(t, "203.0.113.7/32", "2001:db8::1/128", "198.51.100.9/32"),
-		DenyCIDRs:           prefixes(t, "198.51.100.0/24", "2001:db8:1::/48", "10.0.0.0/8"),
-		AllowCIDRs:          prefixes(t, "127.0.0.1/32", "::1/128", "10.1.0.0/16", "192.168.7.0/24", "fd00:1234::/32"),
-		MetricsAddr:         "127.0.0.1:9090",
-		LogLevel:            LogDebug,
-		LogFormat:           LogJSON,
-		ShutdownTimeout:     5 * time.Second,
+		ListenAddr:                   "[::1]:8443",
+		PublicName:                   "relay.example.com",
+		TLSCertFile:                  "/etc/otus-relay/tls.crt",
+		TLSKeyFile:                   "/etc/otus-relay/tls.key",
+		ACMEEmail:                    "ops@example.com",
+		ACMECacheDir:                 "/data/acme",
+		ACMEDirectoryURL:             "https://acme-staging-v02.api.letsencrypt.org/directory",
+		Auth:                         []AuthMode{AuthStatic, AuthPrivacyPass},
+		StaticTokens:                 []Secret{tokenA, tokenB},
+		KeyDir:                       "/data/keys",
+		KeyRotation:                  72 * time.Hour,
+		KeyMirror:                    "https://raw.githubusercontent.com/example/keys/main/relay.json",
+		SpentMax:                     1000,
+		PoWBits:                      0,
+		IssuancePerDay:               0,
+		BatchMax:                     1000,
+		UnsafeAllowMissingSpentStore: true,
+		UnsafeKeyReset:               true,
+		MaxTunnelBytes:               1 << 20,
+		TunnelLifetime:               2 * time.Minute,
+		IdleTimeout:                  30 * time.Second,
+		HeaderTimeout:                5 * time.Second,
+		DialTimeout:                  1500 * time.Millisecond,
+		MaxTunnelsPerClient:          4,
+		MaxDials:                     32,
+		MaxTunnels:                   128,
+		SelfAddrs:                    prefixes(t, "203.0.113.7/32", "2001:db8::1/128", "198.51.100.9/32"),
+		DenyCIDRs:                    prefixes(t, "198.51.100.0/24", "2001:db8:1::/48", "10.0.0.0/8"),
+		AllowCIDRs:                   prefixes(t, "127.0.0.1/32", "::1/128", "10.1.0.0/16", "192.168.7.0/24", "fd00:1234::/32"),
+		MetricsAddr:                  "127.0.0.1:9090",
+		LogLevel:                     LogDebug,
+		LogFormat:                    LogJSON,
+		ShutdownTimeout:              5 * time.Second,
 	}
 	warnings := got.Warnings
 	got.Warnings = nil
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("config:\n got %#v\nwant %#v", got, want)
 	}
-	// Proof of work and the issuance limit are both off, and an allow list is set.
-	if len(warnings) != 2 || !strings.Contains(warnings[0], "tokens are free") ||
-		!strings.Contains(warnings[1], "RELAY_ALLOW_CIDRS") {
-		t.Errorf("warnings = %q, want free tokens and RELAY_ALLOW_CIDRS", warnings)
+	// Proof of work and the issuance limit are both off, both recovery settings are on, and an
+	// allow list is set.
+	if len(warnings) != 4 || !strings.Contains(warnings[0], "tokens are free") ||
+		!strings.HasPrefix(warnings[1], "RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE is on: ") ||
+		!strings.HasPrefix(warnings[2], "RELAY_UNSAFE_KEY_RESET is on: ") ||
+		!strings.Contains(warnings[3], "RELAY_ALLOW_CIDRS") {
+		t.Errorf("warnings = %q, want free tokens, the two recovery settings and RELAY_ALLOW_CIDRS", warnings)
 	}
 	if got := got.StaticTokenValues(); !slices.Equal(got, []string{tokenA, tokenB}) {
 		t.Errorf("StaticTokenValues = %d tokens, want tokenA and tokenB", len(got))
@@ -952,6 +959,55 @@ func TestKeyDirFromEnv(t *testing.T) {
 	// Load gives the same answer.
 	if c := mustLoad(t, base.with("RELAY_KEY_DIR", "/data/keys")); c.KeyDir != "/data/keys" {
 		t.Errorf("Load KeyDir = %q", c.KeyDir)
+	}
+}
+
+func TestKeyRecoveryWarnings(t *testing.T) {
+	c := mustLoad(t, base.with("RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", tokenA,
+		"RELAY_UNSAFE_KEY_RESET", "true", "RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE", "false"))
+	if !c.UnsafeKeyReset || c.UnsafeAllowMissingSpentStore {
+		t.Errorf("UnsafeKeyReset %v, UnsafeAllowMissingSpentStore %v", c.UnsafeKeyReset, c.UnsafeAllowMissingSpentStore)
+	}
+	if len(c.Warnings) != 1 || c.Warnings[0] != "RELAY_UNSAFE_KEY_RESET is on but has no effect: RELAY_AUTH does not include privacypass." {
+		t.Errorf("warnings = %q", c.Warnings)
+	}
+	if _, err := Load(base.with("RELAY_UNSAFE_KEY_RESET", "yes").getenv); err == nil ||
+		!strings.Contains(err.Error(), "RELAY_UNSAFE_KEY_RESET: ") {
+		t.Errorf("bad boolean: %v", err)
+	}
+}
+
+func TestMirrorFromEnv(t *testing.T) {
+	// Only the three mirror variables are read, so the command needs no other setting.
+	var asked []string
+	getenv := func(e env) func(string) string {
+		return func(name string) string {
+			asked = append(asked, name)
+			return e[name]
+		}
+	}
+	m, err := MirrorFromEnv(getenv(env{"RELAY_AUTH": "nonsense", "RELAY_STATIC_TOKENS_FILE": "/nowhere"}))
+	want := MirrorSettings{KeyDir: "/var/lib/otus-relay/keys", KeyRotation: 720 * time.Hour, BatchMax: 100}
+	if err != nil || m != want {
+		t.Errorf("defaults: %+v, %v", m, err)
+	}
+	m, err = MirrorFromEnv(getenv(env{"RELAY_KEY_DIR": "/data/keys", "RELAY_KEY_ROTATION": " 96h ", "RELAY_BATCH_MAX": "7"}))
+	want = MirrorSettings{KeyDir: "/data/keys", KeyRotation: 96 * time.Hour, BatchMax: 7}
+	if err != nil || m != want {
+		t.Errorf("set: %+v, %v", m, err)
+	}
+	for _, n := range asked {
+		if n != "RELAY_KEY_DIR" && n != "RELAY_KEY_ROTATION" && n != "RELAY_BATCH_MAX" {
+			t.Errorf("MirrorFromEnv read %s", n)
+		}
+	}
+	_, err = MirrorFromEnv(env{"RELAY_KEY_ROTATION": "30d", "RELAY_BATCH_MAX": "many"}.getenv)
+	if err == nil || !strings.Contains(err.Error(), "RELAY_KEY_ROTATION: \"30d\" is not a duration") ||
+		!strings.Contains(err.Error(), "RELAY_BATCH_MAX: \"many\" is not a whole number") {
+		t.Errorf("bad values: %v", err)
+	}
+	if _, err := MirrorFromEnv(env{"RELAY_KEY_ROTATION": "24h"}.getenv); err == nil || !strings.Contains(err.Error(), "too short") {
+		t.Errorf("short rotation: %v", err)
 	}
 }
 
