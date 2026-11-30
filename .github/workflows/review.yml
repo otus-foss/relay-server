@@ -1,0 +1,20 @@
+name: review
+
+# Asks the T3 review agent for one review of a pull request. The rules live in core's reviewer
+# workflow. GitHub runs this trigger from main.
+on:
+  pull_request_target:
+    types: [ready_for_review, labeled]
+
+permissions: {}
+
+jobs:
+  reviewer:
+    if: github.event.action == 'ready_for_review' || github.event.label.name == 'review'
+    uses: otus-foss/core/.github/workflows/reviewer.yml@main
+    permissions:
+      issues: write
+      pull-requests: write
+    secrets:
+      webhook-url: ${{ secrets.T3_REVIEW_WEBHOOK_URL }}
+      webhook-secret: ${{ secrets.T3_REVIEW_WEBHOOK_SECRET }}
