@@ -37,8 +37,8 @@ type Resolver interface {
 	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
 }
 
-// Dialer opens TCP connections to public addresses only. The zero value is not usable: Policy may
-// be nil (built-in rules only), everything else has defaults.
+// Dialer opens TCP connections to public addresses only. The zero value is ready to use: a nil
+// Policy applies the built-in rules only, and every other field has a default.
 //
 // A name that resolves to any refused address is refused as a whole (ErrForbidden) before any
 // connect, instead of trying only the allowed addresses. A legitimate image host has no reason to
@@ -69,13 +69,21 @@ func (d *Dialer) Dial(ctx context.Context, host string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	addrs, err := d.resolve(ctx, host)
+	found, err := d.resolve(ctx, host)
 	if err != nil {
 		return nil, err
 	}
-	for _, a := range addrs {
+	// Check the addresses as resolved: Check refuses a zone before it unmaps, and Unmap would
+	// drop the zone of an IPv4-mapped address. Only the address to dial is unmapped.
+	addrs := make([]netip.Addr, 0, len(found))
+	seen := make(map[netip.Addr]bool, len(found))
+	for _, a := range found {
 		if d.Policy.Check(a) != nil {
 			return nil, ErrForbidden
+		}
+		if a = a.Unmap(); !seen[a] {
+			seen[a] = true
+			addrs = append(addrs, a)
 		}
 	}
 	limit := d.MaxAddrs
@@ -123,16 +131,18 @@ func (d *Dialer) dialOne(ctx context.Context, nd *net.Dialer, ap netip.AddrPort,
 func (d *Dialer) control(port uint16) func(string, string, syscall.RawConn) error {
 	return func(network, address string, c syscall.RawConn) error {
 		ap, err := netip.ParseAddrPort(address)
-		if err != nil || ap.Port() != port {
+		if err != nil || ap.Port() != port || ap.Addr().Zone() != "" {
 			return ErrForbidden
 		}
 		return d.Policy.Control(network, address, c)
 	}
 }
 
+// resolve returns the addresses of host as found, not unmapped, zones included, so the caller's
+// Check sees exactly what the resolver returned.
 func (d *Dialer) resolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	if a, err := netip.ParseAddr(host); err == nil {
-		return []netip.Addr{a.Unmap()}, nil
+		return []netip.Addr{a}, nil
 	}
 	if host == "" || strings.ContainsAny(host, "%:/[] ") {
 		return nil, ErrResolve
@@ -148,25 +158,17 @@ func (d *Dialer) resolve(ctx context.Context, host string) ([]netip.Addr, error)
 	}
 	found, err := r.LookupNetIP(ctx, "ip", name)
 	if err != nil {
-		if ctx.Err() != nil {
+		// Only the dial timeout is a timeout (504), as in classify. A caller that cancelled
+		// gets an ordinary failure.
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, ErrTimeout
 		}
 		return nil, ErrResolve
 	}
-	seen := make(map[netip.Addr]bool, len(found))
-	addrs := make([]netip.Addr, 0, len(found))
-	for _, a := range found {
-		// A zone survives Unmap and is refused by Check.
-		a = a.Unmap()
-		if !seen[a] {
-			seen[a] = true
-			addrs = append(addrs, a)
-		}
-	}
-	if len(addrs) == 0 {
+	if len(found) == 0 {
 		return nil, ErrResolve
 	}
-	return addrs, nil
+	return found, nil
 }
 
 // classify turns a dial error into one of the package's errors.

@@ -84,9 +84,13 @@ func TestDialForbidden(t *testing.T) {
 		"mixed.test.":   {"127.0.0.1", "10.0.0.1"},
 		"zoned.test.":   {"fe80::1%lo"},
 		"meta.test.":    {"169.254.169.254"},
+		// Unmap drops the zone of an IPv4-mapped address; the zone must be refused first.
+		"zonedmapped.test.": {"::ffff:127.0.0.1%eth0"},
+		"zonedv4.test.":     {"127.0.0.1", "::ffff:127.0.0.1%lo"},
 	}}
 	d := &Dialer{Policy: loopbackAllowed, Resolver: r, Port: port}
-	for _, host := range []string{"10.0.0.1", "169.254.169.254", "private.test", "mixed.test", "zoned.test", "meta.test"} {
+	for _, host := range []string{"10.0.0.1", "169.254.169.254", "private.test", "mixed.test", "zoned.test", "meta.test",
+		"zonedmapped.test", "zonedv4.test", "::ffff:127.0.0.1%eth0", "::1%lo"} {
 		if _, err := d.Dial(context.Background(), host); !errors.Is(err, ErrForbidden) {
 			t.Errorf("%s: got %v", host, err)
 		}
@@ -113,6 +117,13 @@ func TestDialResolveErrors(t *testing.T) {
 	d.Timeout = 50 * time.Millisecond
 	if _, err := d.Dial(context.Background(), "slow.test"); !errors.Is(err, ErrTimeout) {
 		t.Errorf("slow: got %v", err)
+	}
+	// A caller that cancels is not a timeout (504), only the dial timeout is.
+	d.Timeout = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := d.Dial(ctx, "slow.test"); !errors.Is(err, ErrResolve) {
+		t.Errorf("cancelled: got %v", err)
 	}
 }
 
@@ -154,7 +165,7 @@ func TestControlChecksPort(t *testing.T) {
 	if err := ctl("tcp", "127.0.0.1:443", nil); err != nil {
 		t.Error(err)
 	}
-	for _, a := range []string{"127.0.0.1:80", "8.8.8.8:22", "nonsense", "10.0.0.1:443"} {
+	for _, a := range []string{"127.0.0.1:80", "8.8.8.8:22", "nonsense", "10.0.0.1:443", "[::ffff:127.0.0.1%eth0]:443", "[::1%lo]:443"} {
 		if err := ctl("tcp", a, nil); !errors.Is(err, ErrForbidden) {
 			t.Errorf("%s: %v", a, err)
 		}
