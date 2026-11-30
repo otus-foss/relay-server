@@ -843,33 +843,20 @@ func TestGlobalTunnelLimit(t *testing.T) {
 }
 
 func TestDialLimit(t *testing.T) {
-	release := make(chan struct{})
-	entered := make(chan struct{}, 1)
+	d := newBlockingDialer()
 	e := newEnv(t, withConfig(func(c *Config) {
 		c.MaxDials = 1
-		c.Dialer = dialFunc(func(ctx context.Context, _ string) (net.Conn, error) {
-			entered <- struct{}{}
-			select {
-			case <-release:
-			case <-ctx.Done():
-			}
-			return nil, netguard.ErrUnreachable
-		})
+		c.Dialer = d
 	}))
-	first := make(chan string, 1)
-	go func() {
-		head, _, _ := e.do(authed("img.test:443"))
-		first <- head
-	}()
-	<-entered
+	finish := e.startBlocked(d)
 	head, _, _ := e.do(authed("img.test:443"))
 	if head != "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n" {
 		t.Errorf("got %q", head)
 	}
-	close(release)
-	if head := <-first; !strings.HasPrefix(head, "HTTP/1.1 502 ") {
+	if head := finish(); !strings.HasPrefix(head, "HTTP/1.1 502 ") {
 		t.Errorf("first got %q", head)
 	}
+	eventually(t, "dial slot freed", func() bool { return e.srv.dials.n.Load() == 0 })
 }
 
 func TestPerClientDialLimit(t *testing.T) {
@@ -896,8 +883,65 @@ func TestPerClientDialLimit(t *testing.T) {
 	})
 }
 
+// TestLimitsSpendNoToken checks the contract in docs/protocol.md: parsing, port and concurrency
+// checks run before the token is looked at, so these refusals never call the authenticator.
+func TestLimitsSpendNoToken(t *testing.T) {
+	const (
+		badRequest  = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+		forbidden   = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+		tooMany     = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n"
+		unavailable = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"
+	)
+	cases := []struct {
+		name    string
+		cfg     func(c *Config, d *blockingDialer)
+		prepare func(e *env, d *blockingDialer)
+		req     string
+		want    string
+	}{
+		{"bad request", nil, nil,
+			"CONNECT img.test:443 HTTP/1.1\r\nHost: other.test:443\r\nProxy-Authorization: Bearer " + secret + "\r\n\r\n", badRequest},
+		{"port", nil, nil, authed("img.test:80"), forbidden},
+		{"per-client tunnels", func(c *Config, _ *blockingDialer) { c.PerClientTunnels = 1 },
+			func(e *env, _ *blockingDialer) { e.holdTunnel() }, authed("img.test:443"), tooMany},
+		{"per-client dials", func(c *Config, d *blockingDialer) { c.PerClientDials = 1; c.Dialer = d },
+			func(e *env, d *blockingDialer) { e.startBlocked(d) }, authed("img.test:443"), tooMany},
+		{"max tunnels", func(c *Config, _ *blockingDialer) { c.MaxTunnels = 1 },
+			func(e *env, _ *blockingDialer) { e.holdTunnel() }, authed("img.test:443"), unavailable},
+		{"max dials", func(c *Config, d *blockingDialer) { c.MaxDials = 1; c.Dialer = d },
+			func(e *env, d *blockingDialer) { e.startBlocked(d) }, authed("img.test:443"), unavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			d := newBlockingDialer()
+			e := newEnv(t, withConfig(func(c *Config) {
+				inner := c.Auth
+				c.Auth = authFunc(func(ctx context.Context, v string) error {
+					calls.Add(1)
+					return inner.Authenticate(ctx, v)
+				})
+				if tc.cfg != nil {
+					tc.cfg(c, d)
+				}
+			}))
+			if tc.prepare != nil {
+				tc.prepare(e, d)
+			}
+			before := calls.Load()
+			if head, _, _ := e.do(tc.req); head != tc.want {
+				t.Fatalf("got %q, want %q", head, tc.want)
+			}
+			if n := calls.Load() - before; n != 0 {
+				t.Errorf("%d Authenticate calls for a refusal that must not spend a token", n)
+			}
+		})
+	}
+}
+
 func TestSlowLoris(t *testing.T) {
-	e := newEnv(t, withConfig(func(c *Config) { c.HeadTimeout = 200 * time.Millisecond }))
+	const headTimeout = 200 * time.Millisecond
+	e := newEnv(t, withConfig(func(c *Config) { c.HeadTimeout = headTimeout }))
 	c := e.dial()
 	start := time.Now()
 	_, _ = io.WriteString(c, "CONNECT img.test:443 HTTP/1.1\r\nHost: img")
@@ -905,7 +949,7 @@ func TestSlowLoris(t *testing.T) {
 	if len(got) != 0 {
 		t.Errorf("got %q", got)
 	}
-	if d := time.Since(start); d < 150*time.Millisecond {
+	if d := time.Since(start); d < headTimeout/2 {
 		t.Errorf("closed after %v", d)
 	}
 	eventually(t, "counted", func() bool { return e.count("relay_request_head_failures_total", "", "") == 1 })
