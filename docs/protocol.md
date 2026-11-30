@@ -109,7 +109,7 @@ is both the issuer and the origin.
 
 **Challenge.** Tokens are fetched in advance, so the challenge is fixed per relay and key:
 
-- `issuer_name` = the relay's public host name (`RELAY_PUBLIC_NAME`), e.g. `relay.otus.example`;
+- `issuer_name` = the relay's public host name (`RELAY_PUBLIC_NAME`), e.g. `relay.otusfoss.com` (the default Otus relay);
 - `redemption_context` = empty;
 - `origin_info` = the same host name.
 
