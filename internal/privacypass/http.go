@@ -122,13 +122,16 @@ func readBody(w http.ResponseWriter, r *http.Request, mediaType string, limit in
 	return body, 0
 }
 
-// issue runs the checks that follow parsing, in order of cost (key, proof of work, limit), and
-// signs. It writes the error response itself and returns false on failure.
+// issue runs the checks that follow parsing, cheapest first (key, key cap, issuance limit without
+// counting, proof of work, issuance limit counting, key cap counting), and signs. A client over
+// its limit is refused before its proof of work is checked, so its solved challenge stays unused
+// and it cannot fill the used-challenge table. It writes the error response itself and returns
+// false on failure.
 func (i *Issuer) issue(w http.ResponseWriter, r *http.Request, reqs []*TokenRequest) ([]byte, bool) {
 	now := i.now()
 	k := i.issuingKey(i.st.Load(), now)
 	if k == nil {
-		i.fail(w, http.StatusServiceUnavailable, reasonBusy)
+		i.unavailable(w, time.Minute, reasonBusy)
 		return nil, false
 	}
 	for _, req := range reqs {
@@ -139,15 +142,23 @@ func (i *Issuer) issue(w http.ResponseWriter, r *http.Request, reqs []*TokenRequ
 			return nil, false
 		}
 	}
-	if k.store.full() {
-		i.storeFull(k)
-		i.fail(w, http.StatusServiceUnavailable, reasonBusy)
+	if k.store.exhaustedFor(len(reqs)) {
+		i.keyExhausted(w, k, now)
 		return nil, false
 	}
 	addr, ok := clientkey.AddrOf(r.RemoteAddr)
 	if !ok {
 		i.fail(w, http.StatusBadRequest, reasonBadRequest)
 		return nil, false
+	}
+	var ck clientkey.Key
+	if i.limit != nil {
+		ck = i.keyer.Key(addr)
+		if allowed, retry := i.limit.check(ck, len(reqs), now); !allowed {
+			w.Header().Set("Retry-After", retryAfter(retry))
+			i.fail(w, http.StatusTooManyRequests, reasonLimit)
+			return nil, false
+		}
 	}
 	if i.cfg.PoWBits > 0 {
 		vals := r.Header.Values(PoWHeader)
@@ -157,8 +168,7 @@ func (i *Issuer) issue(w http.ResponseWriter, r *http.Request, reqs []*TokenRequ
 		}
 		switch err := i.pow.verify(vals[0], now); {
 		case errors.Is(err, errPoWBusy):
-			w.Header().Set("Retry-After", "60")
-			i.fail(w, http.StatusServiceUnavailable, reasonBusy)
+			i.unavailable(w, time.Minute, reasonBusy)
 			return nil, false
 		case err != nil:
 			i.fail(w, http.StatusForbidden, reasonPoW)
@@ -166,10 +176,9 @@ func (i *Issuer) issue(w http.ResponseWriter, r *http.Request, reqs []*TokenRequ
 		}
 	}
 	if i.limit != nil {
-		allowed, retry, err := i.limit.take(i.keyer.Key(addr), len(reqs), now)
+		allowed, retry, err := i.limit.take(ck, len(reqs), now)
 		if err != nil {
-			w.Header().Set("Retry-After", "60")
-			i.fail(w, http.StatusServiceUnavailable, reasonBusy)
+			i.unavailable(w, time.Minute, reasonBusy)
 			return nil, false
 		}
 		if !allowed {
@@ -177,6 +186,16 @@ func (i *Issuer) issue(w http.ResponseWriter, r *http.Request, reqs []*TokenRequ
 			i.fail(w, http.StatusTooManyRequests, reasonLimit)
 			return nil, false
 		}
+	}
+	// Count the tokens against the key's cap, durably, before signing them.
+	switch err := k.store.reserveIssue(len(reqs)); {
+	case errors.Is(err, errKeyExhausted):
+		i.keyExhausted(w, k, now)
+		return nil, false
+	case err != nil:
+		i.cfg.Logger.Error("privacypass: spent-nonce store failed", "err", err)
+		i.unavailable(w, time.Minute, reasonBusy)
+		return nil, false
 	}
 	out := make([]byte, 0, len(reqs)*TokenResponseSize)
 	for _, req := range reqs {
@@ -190,6 +209,22 @@ func (i *Issuer) issue(w http.ResponseWriter, r *http.Request, reqs []*TokenRequ
 	}
 	i.m.issued.Add(uint64(len(reqs)))
 	return out, true
+}
+
+// keyExhausted answers 503 when the issuing key has issued its cap of tokens. Retry-After is the
+// end of the key's issuing period, when the next key takes over.
+func (i *Issuer) keyExhausted(w http.ResponseWriter, k *key, now time.Time) {
+	if k.store.exhausted.CompareAndSwap(false, true) {
+		i.cfg.Logger.Error("privacypass: issuing key reached its token cap; refusing issuance until the next key",
+			"not_before", k.notBefore.Unix(), "cap", i.cfg.SpentCap)
+	}
+	i.unavailable(w, k.notBefore.Add(i.cfg.Rotation).Sub(now), reasonExhausted)
+}
+
+// unavailable answers 503 with Retry-After.
+func (i *Issuer) unavailable(w http.ResponseWriter, retry time.Duration, reason string) {
+	w.Header().Set("Retry-After", retryAfter(retry))
+	i.fail(w, http.StatusServiceUnavailable, reason)
 }
 
 func retryAfter(d time.Duration) string {

@@ -73,6 +73,18 @@ type Config struct {
 	// Metrics receives the counters. Nil means metrics.Default.
 	Metrics *metrics.Registry
 
+	// AllowMissingSpentStore lets the Issuer start when a key's spent-nonce store is missing,
+	// making a new empty store. Every token spent under that key before is then accepted once
+	// more. Off by default: a missing store is a startup error, and the operator should rather
+	// remove the key file (its tokens stop working) than set this.
+	AllowMissingSpentStore bool
+	// AllowKeyReset lets the Issuer start over when no key on disk fits the current time: every
+	// key has retired (an outage longer than the verify window, or the clock jumped forward) or
+	// starts more than a rotation period ahead (the clock jumped back). Retired keys are then
+	// deleted and a new key issues at once. Off by default: Maintain refuses to change any key and
+	// New fails, so one run with a wrong clock cannot destroy the keys and spent stores.
+	AllowKeyReset bool
+
 	// GenerateKey makes new issuer keys. Nil means RSA-2048 with e=65537 from crypto/rand.
 	// Tests may supply fixed keys (see package pptest).
 	GenerateKey func() (*rsa.PrivateKey, error)
@@ -188,6 +200,7 @@ const (
 	reasonPoW          = "issue_pow"
 	reasonLimit        = "issue_limit"
 	reasonBusy         = "issue_unavailable"
+	reasonExhausted    = "issue_key_exhausted"
 )
 
 func (m issuerMetrics) refuse(reason string) {
@@ -203,6 +216,10 @@ func New(cfg Config) (*Issuer, error) {
 	}
 	if err := os.MkdirAll(cfg.KeyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("privacypass: key dir: %w", err)
+	}
+	if fi, err := os.Stat(cfg.KeyDir); err == nil && fi.Mode().Perm()&0o077 != 0 {
+		cfg.Logger.Warn("privacypass: key dir is accessible to group or others; restrict it to the relay user (chmod 700)",
+			"mode", fmt.Sprintf("%#o", fi.Mode().Perm()))
 	}
 	ch := TokenChallenge(cfg.PublicName)
 	i := &Issuer{
@@ -252,10 +269,21 @@ func (i *Issuer) Run(ctx context.Context) error {
 	}
 }
 
+// errNoKeyFits is returned by Maintain when no key on disk fits the current time and
+// Config.AllowKeyReset is off.
+var errNoKeyFits = errors.New("privacypass: no key in the key dir fits the current time (every key " +
+	"has retired, or starts more than a rotation period ahead): the clock may be wrong or the relay " +
+	"was down longer than the verify window; keys are left alone. Check the clock, then allow a key " +
+	"reset (Config.AllowKeyReset) to retire them and start over")
+
 // Maintain brings the keys up to date with the schedule at the current time: it retires keys past
 // their verify window (deleting them and their stores), makes an issuing key if there is none,
 // makes the next key as soon as the current one issues, and republishes the directory. Run calls
 // it every minute.
+//
+// When keys exist but none fits the current time, it changes nothing and returns errNoKeyFits,
+// unless Config.AllowKeyReset is set. Keys starting more than one period ahead are ignored (and
+// logged once each).
 func (i *Issuer) Maintain() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -263,6 +291,19 @@ func (i *Issuer) Maintain() error {
 	i.pow.prune(now)
 	if i.limit != nil {
 		i.limit.prune(now)
+	}
+
+	// A wrong clock must not retire every key at once, nor bury them under keys made for it.
+	// The last snapshot stays: requests check their own time against it.
+	if len(i.keys) > 0 && len(i.sched.live(i.keys, now)) == 0 && !i.cfg.AllowKeyReset {
+		return errNoKeyFits
+	}
+	for _, k := range i.keys {
+		if i.sched.tooFarAhead(k, now) && !k.warnedAhead {
+			k.warnedAhead = true
+			i.cfg.Logger.Warn("privacypass: ignoring a key that starts more than a rotation period ahead; "+
+				"it was made under a wrong clock and can be deleted", "not_before", k.notBefore.Unix())
+		}
 	}
 
 	// Take retiring keys out of the snapshot before closing their stores.
@@ -343,16 +384,22 @@ func (i *Issuer) addKey(notBefore time.Time) (*key, error) {
 			break
 		}
 	}
-	if _, err := os.Lstat(k.path); err == nil {
-		return nil, fmt.Errorf("privacypass: key file %s exists", filepath.Base(k.path))
-	}
 	pemBytes, err := encodeKeyPEM(k.priv)
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFileAtomic(k.path, pemBytes); err != nil {
+	// The store first: a key file must never exist without its store (see openStores).
+	spent := k.spentPath(i.cfg.KeyDir)
+	st, err := openSpentStore(spent, k.id, i.cfg.SpentCap, true)
+	if err != nil {
+		return nil, fmt.Errorf("privacypass: %w", err)
+	}
+	if err := writeFileNoClobber(k.path, pemBytes); err != nil {
+		_ = st.close()
+		_ = removeFile(spent)
 		return nil, fmt.Errorf("privacypass: save key: %w", err)
 	}
+	k.store = st
 	i.keys = append(i.keys, k)
 	sortKeys(i.keys)
 	i.cfg.Logger.Info("privacypass: made a key", "not_before", notBefore.Unix(),
@@ -369,13 +416,26 @@ func (i *Issuer) truncatedIDTaken(b byte) bool {
 	return false
 }
 
-// openStores opens the spent-nonce store of every live key that has none yet.
+// openStores opens the spent-nonce store of every live key that has none yet. A missing store is
+// an error unless Config.AllowMissingSpentStore is set: a new empty store would accept every
+// token already spent under the key.
 func (i *Issuer) openStores(now time.Time) error {
 	for _, k := range i.sched.live(i.keys, now) {
 		if k.store != nil {
 			continue
 		}
-		s, err := openSpentStore(k.spentPath(i.cfg.KeyDir), k.id, i.cfg.SpentCap)
+		path := k.spentPath(i.cfg.KeyDir)
+		s, err := openSpentStore(path, k.id, i.cfg.SpentCap, false)
+		if errors.Is(err, errSpentStoreGone) && i.cfg.AllowMissingSpentStore {
+			i.cfg.Logger.Warn("privacypass: a key's spent-nonce store is missing; starting it empty, so tokens "+
+				"spent under this key before are accepted again", "not_before", k.notBefore.Unix())
+			s, err = openSpentStore(path, k.id, i.cfg.SpentCap, true)
+		}
+		if errors.Is(err, errSpentStoreGone) {
+			return fmt.Errorf("privacypass: key %s has no spent-nonce store (%s), so its spent tokens "+
+				"would be accepted again; remove the key file to retire the key, or allow a missing store "+
+				"(Config.AllowMissingSpentStore) to accept that", filepath.Base(k.path), filepath.Base(path))
+		}
 		if err != nil {
 			return fmt.Errorf("privacypass: %w", err)
 		}
@@ -384,8 +444,12 @@ func (i *Issuer) openStores(now time.Time) error {
 	return nil
 }
 
-// retire closes and deletes a key's store, then deletes the key.
+// retire deletes a key, then closes and deletes its store. The key goes first so that a crash in
+// between leaves an orphan store (removed at startup), never a key without its store.
 func (i *Issuer) retire(k *key) error {
+	if err := removeFile(k.path); err != nil {
+		return err
+	}
 	// k.store stays set: a request holding an older snapshot may still use it, and gets an error
 	// from the closed store.
 	if k.store != nil {
@@ -394,9 +458,6 @@ func (i *Issuer) retire(k *key) error {
 		}
 	}
 	if err := removeFile(k.spentPath(i.cfg.KeyDir)); err != nil {
-		return err
-	}
-	if err := removeFile(k.path); err != nil {
 		return err
 	}
 	i.cfg.Logger.Info("privacypass: retired a key", "not_before", k.notBefore.Unix())

@@ -24,8 +24,11 @@ import (
 //	key-<not-before unix seconds>.pem   PKCS#8 RSA-2048 private key, mode 0600
 //	spent-<token_key_id hex>.db        spent-nonce store of that key (bbolt), mode 0600
 //
-// A key's not-before is when it starts issuing. Key files are written to a temporary file, synced,
-// renamed into place and the directory synced, so a crash never leaves a partial key.
+// A key's not-before is when it starts issuing. A key's store is created before its key file, and
+// deleted after it, so a key file never lacks its store; a key whose store is missing is a startup
+// error (see Config.AllowMissingSpentStore). Key files are written to a temporary file, synced,
+// hard-linked into place (never replacing a file) and the directory synced, so a crash never
+// leaves a partial key.
 
 const (
 	// DefaultRotation is the default rotation period P.
@@ -50,6 +53,9 @@ type key struct {
 	signer    blindrsa.Signer
 	path      string
 	store     *spentStore // nil when loaded read-only
+	// warnedAhead is set once Maintain logged that the key starts too far ahead. Guarded by
+	// Issuer.mu.
+	warnedAhead bool
 }
 
 func (k *key) truncatedID() byte { return k.id[31] }
@@ -155,20 +161,17 @@ func encodeKeyPEM(priv *rsa.PrivateKey) ([]byte, error) {
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
 }
 
-// writeFileAtomic writes data to path with mode 0600: temporary file, fsync, rename, fsync of the
-// directory.
-func writeFileAtomic(path string, data []byte) (err error) {
+// writeFileNoClobber writes data to path with mode 0600 without ever replacing an existing file:
+// temporary file, fsync, hard link to path (which fails if path exists), removal of the temporary
+// file, fsync of the directory. A crash never leaves a partial file at path.
+func writeFileNoClobber(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, tmpPrefix+"*")
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
-	defer func() {
-		if err != nil {
-			_ = os.Remove(tmp)
-		}
-	}()
+	defer func() { _ = os.Remove(tmp) }()
 	if err = f.Chmod(0o600); err != nil {
 		_ = f.Close()
 		return err
@@ -184,7 +187,10 @@ func writeFileAtomic(path string, data []byte) (err error) {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(tmp, path); err != nil {
+	if err = os.Link(tmp, path); err != nil {
+		return err
+	}
+	if err = os.Remove(tmp); err != nil {
 		return err
 	}
 	return syncDir(dir)
@@ -223,15 +229,23 @@ func (s schedule) retiresAt(k *key) time.Time { return k.notBefore.Add(2 * s.per
 // publishedAt is when a key appears in the directory.
 func (s schedule) publishedAt(k *key) time.Time { return k.notBefore.Add(-PublishAhead) }
 
-// live returns the keys that have not retired at now.
+// live returns the keys that have not retired at now and fit the schedule at now: a key whose
+// not-before is more than one period ahead was made under a wrong clock and is ignored (see
+// tooFarAhead).
 func (s schedule) live(keys []*key, now time.Time) []*key {
 	var out []*key
 	for _, k := range keys {
-		if now.Before(s.retiresAt(k)) {
+		if now.Before(s.retiresAt(k)) && !s.tooFarAhead(k, now) {
 			out = append(out, k)
 		}
 	}
 	return out
+}
+
+// tooFarAhead reports whether k starts issuing more than one period after now. The schedule never
+// makes such a key: the next key starts one period after the current one, which has started.
+func (s schedule) tooFarAhead(k *key, now time.Time) bool {
+	return k.notBefore.After(now.Add(s.period))
 }
 
 // issuing returns the key that issues at now: the newest key whose not-before has passed, if its

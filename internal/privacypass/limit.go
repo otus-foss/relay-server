@@ -80,23 +80,49 @@ func (l *limiter) take(k clientkey.Key, n int, now time.Time) (bool, time.Durati
 		l.m[k] = u
 	}
 	u.advance(h)
+	if fit, retry := l.fits(u, n, h, now); !fit {
+		return false, retry, nil
+	}
+	u.hours[h%24] += uint32(n) //nolint:gosec // n <= perDay, an int from config
+	return true, 0, nil
+}
+
+// check reports whether take(k, n, now) would succeed as far as the limit goes, without counting
+// anything or adding k to the table.
+func (l *limiter) check(k clientkey.Key, n int, now time.Time) (bool, time.Duration) {
+	h := now.Unix() / 3600
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	u, ok := l.m[k]
+	if !ok {
+		u = &usage{last: h}
+	} else {
+		cp := *u
+		u = &cp
+	}
+	u.advance(h)
+	return l.fits(u, n, h, now)
+}
+
+// fits reports whether n more tokens fit u's window at hour h, and if not, how long until they
+// do. u must be advanced to h.
+func (l *limiter) fits(u *usage, n int, h int64, now time.Time) (bool, time.Duration) {
 	total := u.total()
 	if total+n <= l.perDay {
-		u.hours[h%24] += uint32(n) //nolint:gosec // n <= perDay, an int from config
-		return true, 0, nil
+		return true, 0
 	}
 	if n > l.perDay {
-		return false, 24 * time.Hour, nil
+		return false, 24 * time.Hour
 	}
 	// Walk the window from its oldest hour; hour x leaves the window at the start of hour x+24.
 	freed := 0
 	for x := h - 23; x <= h; x++ {
 		freed += int(u.hours[x%24])
 		if total-freed+n <= l.perDay {
-			return false, time.Unix((x+24)*3600, 0).Sub(now), nil
+			return false, time.Unix((x+24)*3600, 0).Sub(now)
 		}
 	}
-	return false, 24 * time.Hour, nil
+	return false, 24 * time.Hour
 }
 
 func (l *limiter) prune(now time.Time) {

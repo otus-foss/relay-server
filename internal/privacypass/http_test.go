@@ -300,6 +300,44 @@ func TestIssuanceLimit(t *testing.T) {
 	}
 }
 
+// A client over its limit is refused before its proof of work is checked: the challenge is not
+// marked used and stays valid.
+func TestIssuanceLimitBeforePoW(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.IssuancePerDay = 1 })
+	reqs, _ := e.requests(1)
+	body := reqs[0].Marshal()
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, body, e.powHeader()); res.code != 200 {
+		t.Fatal(res.code)
+	}
+	hdr := e.powHeader()
+	used := func() int {
+		e.iss.pow.mu.Lock()
+		defer e.iss.pow.mu.Unlock()
+		return len(e.iss.pow.used)
+	}
+	before := used()
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, body, hdr); res.code != 429 || res.hdr.Get("Retry-After") == "" {
+		t.Fatalf("over limit: %d", res.code)
+	}
+	if used() != before {
+		t.Fatal("over-limit request used its challenge")
+	}
+	// Bad work from an over-limit client is a 429 too: work is never looked at.
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, body, nil); res.code != 429 {
+		t.Fatalf("over limit without work: %d", res.code)
+	}
+	// The challenge is still good for another client.
+	r := httptest.NewRequest("POST", TokenRequestPath, bytes.NewReader(body))
+	r.RemoteAddr = "203.0.113.9:1"
+	r.Header.Set("Content-Type", MediaTokenRequest)
+	r.Header.Set(PoWHeader, hdr[PoWHeader])
+	w := httptest.NewRecorder()
+	e.iss.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || used() != before+1 {
+		t.Fatalf("unused challenge: %d", w.Code)
+	}
+}
+
 func TestIssuanceTablesFull(t *testing.T) {
 	e := newTestEnv(t, func(c *Config) { c.LimitTableSize = 1; c.PoWUsedSize = 1 })
 	reqs, _ := e.requests(1)
@@ -322,28 +360,65 @@ func TestIssuanceTablesFull(t *testing.T) {
 	r.Header.Set("Content-Type", MediaTokenRequest)
 	w := httptest.NewRecorder()
 	off.iss.Handler().ServeHTTP(w, r)
-	if w.Code != 503 {
+	if w.Code != 503 || w.Header().Get("Retry-After") == "" {
 		t.Fatalf("limit table full: %d", w.Code)
 	}
 }
 
-func TestIssuanceStoreFull(t *testing.T) {
-	e := newTestEnv(t, func(c *Config) { c.SpentCap = 1; c.PoWBits = 0 })
-	if err := e.iss.Authenticate(context.Background(), e.token().AuthorizationValue()); err != nil {
-		t.Fatal(err)
+// A key issues at most SpentCap tokens, so the relay's own tokens can never fill its store: every
+// issued token redeems, and issuance answers 503 with Retry-After once the cap is reached.
+func TestIssuanceKeyExhausted(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.SpentCap = 3; c.PoWBits = 0; c.BatchMax = 4 })
+	var toks []*Token
+	issue := func(n, want int) {
+		t.Helper()
+		reqs, ps := e.requests(n)
+		res := e.do("POST", BatchPath, MediaBatchRequest, MarshalBatchRequest(reqs), nil)
+		if res.code != want {
+			t.Fatalf("batch of %d: %d, want %d", n, res.code, want)
+		}
+		if want != 200 {
+			return
+		}
+		for j, p := range ps {
+			tok, err := p.Finalize(res.body[j*Nk : (j+1)*Nk])
+			if err != nil {
+				t.Fatal(err)
+			}
+			toks = append(toks, tok)
+		}
 	}
+	issue(2, 200)
+	issue(2, 503) // would pass the cap; counts nothing
+	issue(1, 200)
+	e.clock.Add(time.Hour)
 	reqs, _ := e.requests(1)
-	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 503 {
-		t.Fatalf("store full: %d", res.code)
+	res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil)
+	if res.code != 503 || res.hdr.Get("Retry-After") != retryAfter(DefaultRotation-time.Hour) {
+		t.Fatalf("exhausted: %d, Retry-After %q", res.code, res.hdr.Get("Retry-After"))
 	}
+	if e.refused(reasonExhausted) != 2 {
+		t.Fatalf("refused %d", e.refused(reasonExhausted))
+	}
+	// The count survives a restart.
+	e.reopen()
+	issue(1, 503)
+	for _, tok := range toks {
+		if err := e.iss.Authenticate(context.Background(), tok.AuthorizationValue()); err != nil {
+			t.Fatalf("issued token refused: %v", err)
+		}
+	}
+	// The next key issues again.
+	e.clock.Set(testEpoch.Add(DefaultRotation))
+	issue(1, 200)
 }
 
 func TestNoIssuingKey(t *testing.T) {
 	e := newTestEnv(t, func(c *Config) { c.PoWBits = 0 })
 	reqs, _ := e.requests(1)
 	_ = e.iss.Close()
-	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 503 {
-		t.Fatalf("closed: %d", res.code)
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 503 || res.hdr.Get("Retry-After") != "60" {
+		t.Fatalf("closed: %d, Retry-After %q", res.code, res.hdr.Get("Retry-After"))
 	}
 	if res := e.do("GET", DirectoryPath, "", nil, nil); res.code != 200 || len(directoryOf(t, res.body).TokenKeys) != 0 {
 		t.Fatal("closed directory")

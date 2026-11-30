@@ -22,7 +22,7 @@ func TestSpentStore(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s.db")
 	id := [32]byte{1}
-	s, err := openSpentStore(path, id, 3)
+	s, err := openSpentStore(path, id, 3, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,10 +45,10 @@ func TestSpentStore(t *testing.T) {
 	}
 
 	// Survives a restart, keeps its count, refuses another key.
-	if _, err := openSpentStore(path, [32]byte{2}, 3); err == nil {
+	if _, err := openSpentStore(path, [32]byte{2}, 3, true); err == nil {
 		t.Fatal("opened for another key")
 	}
-	s, err = openSpentStore(path, id, 3)
+	s, err = openSpentStore(path, id, 3, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestSpentStore(t *testing.T) {
 	}
 	n3 := append([]byte(nil), n2...)
 	n3[1] = 1
-	if fresh, err := s.spend(n3); !fresh || err != nil || !s.full() {
+	if fresh, err := s.spend(n3); !fresh || err != nil || s.n.Load() != 3 {
 		t.Fatal("n3")
 	}
 	n4 := append([]byte(nil), n3...)
@@ -79,7 +79,7 @@ func TestSpentStore(t *testing.T) {
 }
 
 func TestSpentStoreConcurrent(t *testing.T) {
-	s, err := openSpentStore(filepath.Join(t.TempDir(), "s.db"), [32]byte{}, 1000)
+	s, err := openSpentStore(filepath.Join(t.TempDir(), "s.db"), [32]byte{}, 1000, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,10 +251,18 @@ func TestRotationSchedule(t *testing.T) {
 	e.reopen()
 	step(testEpoch.Add(2*P+time.Hour), []int64{T(2), T(1)}, []int64{T(3), T(2), T(1)}, []int64{T(1), T(2), T(3)})
 
-	// After a long outage every key has retired: a new key issues at once.
+	// After a long outage every key has retired: the relay refuses to start until the operator
+	// allows a key reset, then a new key issues at once.
 	later := testEpoch.Add(10 * P)
 	e.clock.Set(later)
-	e.reopen()
+	if err := e.iss.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(e.cfg); !errors.Is(err, errNoKeyFits) {
+		t.Fatalf("start with no fitting key: %v", err)
+	}
+	e.cfg.AllowKeyReset = true
+	e.iss = e.open()
 	step(later, []int64{later.Unix()}, []int64{later.Add(P).Unix(), later.Unix()}, []int64{later.Unix(), later.Add(P).Unix()})
 
 	// The mirror export reads the same document without changing the directory.

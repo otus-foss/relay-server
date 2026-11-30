@@ -64,10 +64,12 @@ func verifyToken(pk *rsa.PublicKey, tok *Token) error {
 		&rsa.PSSOptions{SaltLength: saltSize, Hash: crypto.SHA384})
 }
 
-// storeFull logs once per key that its spent-nonce store is full. No token data is logged.
+// storeFull logs once per key that its spent-nonce store is full. The issuance cap keeps the
+// relay's own tokens from filling it, so this means the store and the issued count disagree. No
+// token data is logged.
 func (i *Issuer) storeFull(k *key) {
 	if k.store.logged.CompareAndSwap(false, true) {
-		i.cfg.Logger.Error("privacypass: spent-nonce store full; refusing tokens and issuance under this key",
+		i.cfg.Logger.Error("privacypass: spent-nonce store full; refusing tokens under this key",
 			"not_before", k.notBefore.Unix(), "cap", i.cfg.SpentCap)
 	}
 }

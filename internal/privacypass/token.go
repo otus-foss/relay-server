@@ -11,6 +11,10 @@
 // to start. When the next key is made (as soon as the current key starts issuing), the operator
 // has until two days before its not-before to publish MirrorDocument (or ExportMirror) at the key
 // mirror; the directory names the key only from then on.
+//
+// The issuance limiter and the proof-of-work HMAC key and used-challenge table live in memory
+// only. A restart resets every client's issuance budget and invalidates outstanding challenges;
+// keys, spent nonces and the per-key issued count are on disk and survive it.
 package privacypass
 
 import (
