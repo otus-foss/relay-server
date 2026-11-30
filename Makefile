@@ -8,7 +8,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: check build fmt fmt-check tidy-check vet lint vuln test e2e fuzz actionlint cover release-check
 
-check: fmt-check tidy-check vet build lint test fuzz vuln actionlint
+check: fmt-check tidy-check vet build lint test e2e fuzz vuln actionlint
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/ ./cmd/...
@@ -36,12 +36,14 @@ lint:
 vuln:
 	govulncheck ./...
 
+# Every package but e2e, which `make e2e` runs.
 test:
-	$(GO) test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
+	$(GO) test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out $$($(GO) list ./... | grep -v '/e2e$$')
 	@$(GO) tool cover -func=coverage.out | tail -n 1
 
 # End-to-end tests: the relay in the test process with a fake image host, and the built binary
-# (skipped with -short). `make test` runs them too; this runs only them, without caching.
+# (skipped with -short). Not part of `make test`: `make check` and the CI e2e job run them, once,
+# without caching.
 e2e:
 	$(GO) test -race -count=1 ./e2e/...
 
