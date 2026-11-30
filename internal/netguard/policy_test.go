@@ -1,10 +1,13 @@
 package netguard
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // refused lists addresses the built-in rules must refuse, by range.
@@ -332,4 +335,26 @@ func FuzzPolicy(f *testing.F) {
 
 func alwaysAddr(a netip.Addr) bool {
 	return containsAny(alwaysRefused, a)
+}
+
+func TestHostAddrsRun(t *testing.T) {
+	var calls atomic.Int32
+	h := NewHostAddrs(func() ([]netip.Addr, error) {
+		calls.Add(1)
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		h.Run(ctx, time.Millisecond)
+		close(done)
+	}()
+	for calls.Load() < 3 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	if !h.Contains(netip.MustParseAddr("8.8.8.8")) {
+		t.Error("not refreshed")
+	}
 }
