@@ -1,4 +1,4 @@
-# Release builds, run by .github/workflows/release.yml on v* tags.
+# Release builds, run by .github/workflows/release.yml on version tags (v1.2.3).
 # Check locally with `make release-check`.
 version: 2
 
