@@ -204,6 +204,12 @@ defences:
   tunnel of the same relay**, so the fetch hides the client IP and the relay cannot change it
   (end-to-end TLS). If the directory names a key the mirror does not, the app stops using the relay
   and says so. For a self-hosted relay without a mirror, this check is skipped.
+  - The mirror is the same JSON as the issuer directory (`otus-relay keys mirror` prints it).
+    The app reads only `token-keys` from it. The mirror may list a key before the directory
+    does: the relay makes the next key a full rotation period before it issues, and puts it in
+    the directory only 2 days ahead.
+  - The app refuses a mirror listing more than 3 keys, and keeps using only keys it has already
+    confirmed while the mirror cannot be fetched.
 
 ## Other endpoints
 
