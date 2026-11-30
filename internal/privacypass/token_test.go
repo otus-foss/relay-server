@@ -246,3 +246,30 @@ func FuzzParseBatchRequest(f *testing.F) {
 		}
 	})
 }
+
+func FuzzParseSPKI(f *testing.F) {
+	for _, k := range testKeys()[:2] {
+		der, err := MarshalSPKI(&k.PublicKey)
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(der)
+		f.Add(der[:len(der)-1])
+	}
+	f.Add([]byte{0x30, 0x00})
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, der []byte) {
+		pk, err := ParseSPKI(der)
+		if err != nil {
+			return
+		}
+		// Whatever parses is a valid token key in the canonical encoding.
+		if checkPublicKey(pk) != nil {
+			t.Fatal("parsed a key that is not RSA-2048 with e=65537")
+		}
+		again, err := MarshalSPKI(pk)
+		if err != nil || !bytes.Equal(again, der) {
+			t.Fatal("parse is not canonical")
+		}
+	})
+}

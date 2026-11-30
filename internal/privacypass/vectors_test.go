@@ -2,7 +2,9 @@ package privacypass
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -11,9 +13,8 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
-
-	"context"
 )
 
 // The interop vectors for app implementations live in testdata/privacypass at the repository
@@ -27,6 +28,8 @@ type vectorKey struct {
 	PrivateKeyPEM     string `json:"private_key_pem"`
 	SPKIBase64URL     string `json:"token_key"`
 	SPKIHex           string `json:"token_key_spki_hex"`
+	ModulusHex        string `json:"modulus_hex"`
+	PublicExponent    int    `json:"public_exponent"`
 	KeyIDHex          string `json:"token_key_id_hex"`
 	TruncatedKeyID    int    `json:"truncated_token_key_id"`
 	NotBefore         int64  `json:"not_before"`
@@ -40,6 +43,7 @@ type vectorToken struct {
 	BlindHex           string `json:"blind_hex"`
 	BlindInverseHex    string `json:"blind_inverse_hex"`
 	TokenInputHex      string `json:"token_input_hex"`
+	EncodedMsgHex      string `json:"encoded_msg_hex"`
 	BlindedMsgHex      string `json:"blinded_msg_hex"`
 	TokenRequestHex    string `json:"token_request_hex"`
 	BlindSigHex        string `json:"blind_sig_hex"`
@@ -58,6 +62,7 @@ type vectorPoW struct {
 	SolutionHex     string `json:"solution_hex"`
 	SolutionBase64  string `json:"solution_base64url"`
 	HashHex         string `json:"hash_hex"`
+	HashZeroBits    int    `json:"hash_leading_zero_bits"`
 	Header          string `json:"otus_pow_header"`
 	ChallengeJSON   string `json:"challenge_json"`
 }
@@ -131,6 +136,8 @@ func makeVectors(t *testing.T) []byte {
 			PrivateKeyPEM:     string(pemBytes),
 			SPKIBase64URL:     base64.URLEncoding.EncodeToString(k.spki),
 			SPKIHex:           hex.EncodeToString(k.spki),
+			ModulusHex:        hex.EncodeToString(priv.N.FillBytes(make([]byte, Nk))),
+			PublicExponent:    priv.E,
 			KeyIDHex:          hex.EncodeToString(k.id[:]),
 			TruncatedKeyID:    int(k.truncatedID()),
 			NotBefore:         notBefore.Unix(),
@@ -162,6 +169,13 @@ func makeVectors(t *testing.T) []byte {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// EMSA-PSS-ENCODE output, before blinding: blinded_msg = encoded_msg * r^e mod n.
+		em := emsaPSSEncode(p.Input(), salt)
+		check := new(big.Int).Exp(r, big.NewInt(int64(priv.E)), priv.N)
+		check.Mul(check, new(big.Int).SetBytes(em)).Mod(check, priv.N)
+		if !bytes.Equal(check.FillBytes(make([]byte, Nk)), req.BlindedMsg[:]) {
+			t.Fatal("encoded_msg does not blind to blinded_msg")
+		}
 		reqs = append(reqs, req)
 		sigs = append(sigs, sig...)
 		raw := tok.Marshal()
@@ -171,6 +185,7 @@ func makeVectors(t *testing.T) []byte {
 			BlindHex:           hex.EncodeToString(rb),
 			BlindInverseHex:    hex.EncodeToString(inv.FillBytes(make([]byte, Nk))),
 			TokenInputHex:      hex.EncodeToString(p.Input()),
+			EncodedMsgHex:      hex.EncodeToString(em),
 			BlindedMsgHex:      hex.EncodeToString(req.BlindedMsg[:]),
 			TokenRequestHex:    hex.EncodeToString(req.Marshal()),
 			BlindSigHex:        hex.EncodeToString(sig),
@@ -183,17 +198,26 @@ func makeVectors(t *testing.T) []byte {
 	v.BatchRequestHex = hex.EncodeToString(MarshalBatchRequest(reqs))
 	v.BatchResponseHex = hex.EncodeToString(sigs)
 
-	// Proof of work with a fixed HMAC key, random part and expiry.
-	p := &pow{bits: 16, max: 10, used: map[[32]byte]int64{}}
+	// Proof of work with a fixed HMAC key, random part and expiry. 17 bits is not a whole number
+	// of bytes: the hash starts with two zero bytes and a third byte below 0x80. The random part is
+	// drawn until that third byte is not zero, so a check that counts whole zero bytes fails.
+	p := &pow{bits: 17, max: 10, used: map[[32]byte]int64{}}
 	copy(p.key[:], rng.bytes(32))
 	var c [PoWChallengeSize]byte
-	copy(c[:32], rng.bytes(32))
+	var sol []byte
 	expiry := testEpoch.Add(PoWLifetime)
-	binary.BigEndian.PutUint64(c[32:40], uint64(expiry.Unix()))
-	copy(c[40:], p.mac(c[:40]))
-	sol, err := SolvePoW(context.Background(), c[:], p.bits, 0)
-	if err != nil {
-		t.Fatal(err)
+	for {
+		copy(c[:32], rng.bytes(32))
+		binary.BigEndian.PutUint64(c[32:40], uint64(expiry.Unix()))
+		copy(c[40:], p.mac(c[:40]))
+		var err error
+		sol, err = SolvePoW(context.Background(), c[:], p.bits, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h := PoWHash(c[:], sol); h[2] != 0 && h[2] < 0x80 {
+			break
+		}
 	}
 	header := b64url(c[:]) + "." + b64url(sol)
 	if err := p.verify(header, testEpoch); err != nil {
@@ -209,6 +233,7 @@ func makeVectors(t *testing.T) []byte {
 		SolutionHex:     hex.EncodeToString(sol),
 		SolutionBase64:  b64url(sol),
 		HashHex:         hex.EncodeToString(PoWHash(c[:], sol)),
+		HashZeroBits:    LeadingZeroBits(PoWHash(c[:], sol)),
 		Header:          header,
 		ChallengeJSON:   string(cj),
 	}
@@ -218,6 +243,66 @@ func makeVectors(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return append(b, '\n')
+}
+
+// emsaPSSEncode is EMSA-PSS-ENCODE (RFC 8017 section 9.1.1) with SHA-384, MGF1-SHA-384 and the
+// given 48-byte salt, for a 2048-bit modulus (emBits 2047, emLen 256). Test use only: it shows the
+// value a client blinds.
+func emsaPSSEncode(msg, salt []byte) []byte {
+	const hLen, emLen = sha512.Size384, Nk
+	mHash := sha512.Sum384(msg)
+	mp := sha512.Sum384(concat(make([]byte, 8), mHash[:], salt))
+	db := make([]byte, emLen-hLen-1)
+	db[len(db)-len(salt)-1] = 0x01
+	copy(db[len(db)-len(salt):], salt)
+	// MGF1-SHA-384 over H.
+	var mask []byte
+	for ctr := uint32(0); len(mask) < len(db); ctr++ {
+		var cb [4]byte
+		binary.BigEndian.PutUint32(cb[:], ctr)
+		h := sha512.Sum384(concat(mp[:], cb[:]))
+		mask = append(mask, h[:]...)
+	}
+	for j := range db {
+		db[j] ^= mask[j]
+	}
+	db[0] &= 0x7f // 8*emLen - emBits = 1 bit
+	return concat(db, mp[:], []byte{0xbc})
+}
+
+// spkiPrefixHex is everything in a token key SPKI before the modulus, the same for every RSA-2048
+// key: SEQUENCE, AlgorithmIdentifier (RSASSA-PSS), BIT STRING, RSAPublicKey SEQUENCE, INTEGER
+// header with its leading zero byte. testdata/privacypass/README.md quotes it.
+const spkiPrefixHex = "30820152303d06092a864886f70d01010a3030a00d300b0609608648016503040202a11a301806092a864886f70d010108300b0609608648016503040202a2030201300382010f003082010a0282010100"
+
+// spkiSuffixHex is everything after the modulus: INTEGER 65537.
+const spkiSuffixHex = "0203010001"
+
+// A Kotlin client cannot hand an id-RSASSA-PSS SPKI to KeyFactory, so it reads the modulus at a
+// fixed offset. That works for every token key: check the layout the README gives.
+func TestSPKILayout(t *testing.T) {
+	prefix, _ := hex.DecodeString(spkiPrefixHex)
+	suffix, _ := hex.DecodeString(spkiSuffixHex)
+	if len(prefix) != 81 || len(prefix)+Nk+len(suffix) != 342 {
+		t.Fatal("layout sizes")
+	}
+	for _, k := range testKeys() {
+		der := mustSPKI(t, k)
+		if !bytes.Equal(der, concat(prefix, k.N.FillBytes(make([]byte, Nk)), suffix)) {
+			t.Fatal("SPKI is not prefix || modulus || suffix")
+		}
+		pk, err := ParseSPKI(der)
+		if err != nil || pk.N.Cmp(new(big.Int).SetBytes(der[81:81+Nk])) != 0 {
+			t.Fatal("modulus offset")
+		}
+	}
+	readme, err := os.ReadFile(filepath.Join(filepath.Dir(vectorsPath), "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readme), spkiPrefixHex) || !strings.Contains(string(readme), spkiSuffixHex) {
+		t.Fatal("README.md does not quote the SPKI layout")
+	}
 }
 
 func TestInteropVectors(t *testing.T) {
