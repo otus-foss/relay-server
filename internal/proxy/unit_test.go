@@ -147,6 +147,11 @@ func TestResponseWriter(t *testing.T) {
 			}
 		}, false,
 			"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\nDate: Fri, 02 Jan 2026 03:04:05 GMT\r\n\r\n"},
+		{"keys differing in case", func(w *responseWriter) {
+			w.Header()["x-a"] = []string{"1"}
+			w.Header()["X-A"] = []string{"2"}
+		}, false,
+			"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nDate: Fri, 02 Jan 2026 03:04:05 GMT\r\nX-A: 2\r\nX-A: 1\r\n\r\n"},
 		{"own date", func(w *responseWriter) { w.Header().Set("Date", "yesterday") }, false,
 			"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\nDate: yesterday\r\n\r\n"},
 	}
@@ -156,5 +161,57 @@ func TestResponseWriter(t *testing.T) {
 		if got := string(w.bytes(c.head, now)); got != c.want {
 			t.Errorf("%s:\ngot  %q\nwant %q", c.name, got, c.want)
 		}
+	}
+}
+
+func TestCountersFixedReasons(t *testing.T) {
+	reg := metrics.NewRegistry()
+	c := newCounters(reg)
+	for _, r := range refuseReasons {
+		if c.refused(r) != reg.CounterWith("relay_requests_refused_total", "", "reason", r) {
+			t.Errorf("refused %s is not the registry's counter", r)
+		}
+	}
+	for _, r := range closeReasons {
+		if c.closed(r) != reg.CounterWith("relay_tunnels_closed_total", "", "reason", r) {
+			t.Errorf("closed %s is not the registry's counter", r)
+		}
+	}
+	for _, f := range []func(string) *metrics.Counter{c.refused, c.closed} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("unknown reason did not panic")
+				}
+			}()
+			f("no_such_reason")
+		}()
+	}
+}
+
+func TestTrackConnRefusals(t *testing.T) {
+	srv, err := New(Config{Auth: auth.None{}, Dialer: dialFunc(nil), Metrics: metrics.NewRegistry(), MaxConns: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := net.Pipe()
+	defer func() { _ = a.Close(); _ = b.Close() }()
+	c, d := net.Pipe()
+	defer func() { _ = c.Close(); _ = d.Close() }()
+	if err := srv.trackConn(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.trackConn(c); !errors.Is(err, errConnLimit) {
+		t.Errorf("full: got %v", err)
+	}
+	srv.untrackConn(a)
+	srv.wg.Done()
+	_ = srv.Close()
+	// Refused because the server is closing, not because it is full: not a connsRefused event.
+	if err := srv.trackConn(c); !errors.Is(err, ErrServerClosed) {
+		t.Errorf("closing: got %v", err)
+	}
+	if len(srv.connsPer.n) != 0 {
+		t.Errorf("per-client slots leaked: %v", srv.connsPer.n)
 	}
 }

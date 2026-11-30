@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -55,6 +56,21 @@ func (s *Server) runTunnel(client net.Conn, clientR io.Reader, up net.Conn) stri
 	t.timer = time.AfterFunc(min(t.idle, t.lifetime), t.watch)
 	t.mu.Unlock()
 	defer t.stopWatch()
+
+	// A forced Shutdown or Close cancels s.ctx and closes the client connection, but a read
+	// blocked on the upstream (for example after the client half-closed) would only notice at
+	// the idle limit. Closing both sides here ends it at once.
+	shutDone := make(chan struct{})
+	stopShut := context.AfterFunc(s.ctx, func() {
+		defer close(shutDone)
+		t.shut(reasonShutdown)
+	})
+	defer func() {
+		if !stopShut() {
+			// The callback has started: wait for it, so it never outlives the tunnel.
+			<-shutDone
+		}
+	}()
 
 	// The first bytes must start a TLS handshake record. This keeps SSH, VPNs and plain HTTP
 	// out of the relay.

@@ -298,13 +298,22 @@ func newEnv(t *testing.T, opts ...option) *env {
 
 func (e *env) dial(protos ...string) net.Conn {
 	e.t.Helper()
-	c, err := net.Dial("tcp", e.addr)
+	c, err := e.dialErr(protos...)
 	if err != nil {
 		e.t.Fatal(err)
 	}
+	return c
+}
+
+// dialErr is dial without failing the test, so other goroutines can use it.
+func (e *env) dialErr(protos ...string) (net.Conn, error) {
+	c, err := net.Dial("tcp", e.addr)
+	if err != nil {
+		return nil, err
+	}
 	if !e.tls {
 		e.t.Cleanup(func() { _ = c.Close() })
-		return c
+		return c, nil
 	}
 	_, pool := certificate(e.t)
 	if len(protos) == 0 {
@@ -313,11 +322,76 @@ func (e *env) dial(protos ...string) net.Conn {
 	tc := tls.Client(c, &tls.Config{ServerName: "relay.test", RootCAs: pool, NextProtos: protos, MinVersion: tls.VersionTLS12})
 	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
 	if err := tc.Handshake(); err != nil {
-		e.t.Fatal(err)
+		_ = c.Close()
+		return nil, err
 	}
 	_ = tc.SetDeadline(time.Time{})
 	e.t.Cleanup(func() { _ = tc.Close() })
-	return tc
+	return tc, nil
+}
+
+// tryDo is do without failing the test, so other goroutines can use it.
+func (e *env) tryDo(raw string) (string, error) {
+	c, err := e.dialErr()
+	if err != nil {
+		return "", err
+	}
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.WriteString(c, raw); err != nil {
+		return "", err
+	}
+	return readResponseHead(e.t, bufio.NewReader(c)), nil
+}
+
+// blockingDialer holds every dial until release is closed (or the server shuts down), then fails
+// it.
+type blockingDialer struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingDialer() *blockingDialer {
+	return &blockingDialer{entered: make(chan struct{}, 16), release: make(chan struct{})}
+}
+
+func (d *blockingDialer) Dial(ctx context.Context, _ string) (net.Conn, error) {
+	d.entered <- struct{}{}
+	select {
+	case <-d.release:
+	case <-ctx.Done():
+	}
+	return nil, netguard.ErrUnreachable
+}
+
+// startBlocked sends an authenticated CONNECT from another goroutine and returns once its dial,
+// held by d, has started. The returned function releases the dial and returns the response head.
+// The test's cleanup does the same, so the goroutine never outlives the test.
+func (e *env) startBlocked(d *blockingDialer) func() string {
+	e.t.Helper()
+	done := make(chan struct{})
+	var head string
+	go func() {
+		defer close(done)
+		h, err := e.tryDo(authed("img.test:443"))
+		if err != nil {
+			e.t.Error(err)
+		}
+		head = h
+	}()
+	finish := sync.OnceValue(func() string {
+		close(d.release)
+		<-done
+		return head
+	})
+	e.t.Cleanup(func() { finish() })
+	select {
+	case <-d.entered:
+	case <-done:
+		e.t.Fatalf("request ended before its dial: %q", head)
+	case <-time.After(5 * time.Second):
+		e.t.Fatal("dial never started")
+	}
+	return finish
 }
 
 // do sends raw and returns the response head and a reader for what follows.
@@ -798,6 +872,30 @@ func TestDialLimit(t *testing.T) {
 	}
 }
 
+func TestPerClientDialLimit(t *testing.T) {
+	d := newBlockingDialer()
+	e := newEnv(t, withConfig(func(c *Config) {
+		c.PerClientDials = 1
+		c.Dialer = d
+	}))
+	finish := e.startBlocked(d)
+	head, _, _ := e.do(authed("img.test:443"))
+	if head != "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n" {
+		t.Errorf("got %q", head)
+	}
+	if e.refusedCount(reasonRateLimited) != 1 {
+		t.Error("not counted")
+	}
+	if head := finish(); !strings.HasPrefix(head, "HTTP/1.1 502 ") {
+		t.Errorf("first got %q", head)
+	}
+	eventually(t, "dial slot freed", func() bool {
+		e.srv.dialsPer.mu.Lock()
+		defer e.srv.dialsPer.mu.Unlock()
+		return len(e.srv.dialsPer.n) == 0
+	})
+}
+
 func TestSlowLoris(t *testing.T) {
 	e := newEnv(t, withConfig(func(c *Config) { c.HeadTimeout = 200 * time.Millisecond }))
 	c := e.dial()
@@ -965,6 +1063,27 @@ func TestHTTPBodyTimeout(t *testing.T) {
 	}
 }
 
+// TestHTTPShortBody: a body shorter than its Content-Length closes the connection without calling
+// the handler, and the claimed length is not allocated up front.
+func TestHTTPShortBody(t *testing.T) {
+	var called atomic.Bool
+	e := newEnv(t, withConfig(func(c *Config) {
+		c.Handler = http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called.Store(true) })
+	}))
+	c := e.dial()
+	_, _ = io.WriteString(c, "POST /echo HTTP/1.1\r\nHost: relay.test\r\nContent-Length: 60000\r\n\r\nabc")
+	if err := closeWrite(c); err != nil {
+		t.Fatal(err)
+	}
+	if got := expectClosed(t, c, c, 2*time.Second); len(got) != 0 {
+		t.Errorf("got %q", got)
+	}
+	eventually(t, "counted", func() bool { return e.count("relay_request_head_failures_total", "", "") == 1 })
+	if called.Load() {
+		t.Error("handler called with a short body")
+	}
+}
+
 func TestNoHandler(t *testing.T) {
 	e := newEnv(t, withConfig(func(c *Config) { c.Handler = nil }))
 	if head, _, _ := e.do("GET /healthz HTTP/1.1\r\nHost: relay.test\r\n\r\n"); head != "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n" {
@@ -1038,6 +1157,66 @@ func TestShutdown(t *testing.T) {
 		}
 		if err := <-done; err != nil {
 			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	t.Run("forced half-closed", func(t *testing.T) {
+		// The client half-closed and the upstream stays silent with its side open: the tunnel
+		// waits in a read on the upstream, which closing the client connection does not end.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotEOF := make(chan struct{})
+		hold := make(chan struct{})
+		upDone := make(chan struct{})
+		go func() {
+			defer close(upDone)
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer func() { _ = c.Close() }()
+			_, _ = io.Copy(io.Discard, c)
+			close(gotEOF)
+			<-hold
+		}()
+		t.Cleanup(func() {
+			close(hold)
+			_ = ln.Close()
+			<-upDone
+		})
+		e := newEnv(t, withConfig(func(c *Config) {
+			c.TunnelIdle = time.Minute
+			c.TunnelLifetime = time.Minute
+			c.Dialer = dialFunc(func(ctx context.Context, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", ln.Addr().String())
+			})
+		}))
+		head, c, _ := e.do(authed("img.test:443") + "\x16\x03abc")
+		if !strings.HasPrefix(head, "HTTP/1.1 200 ") {
+			t.Fatalf("got %q", head)
+		}
+		if err := closeWrite(c); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-gotEOF:
+		case <-time.After(5 * time.Second):
+			t.Fatal("upstream never saw the half-close")
+		}
+		closed := make(chan struct{})
+		go func() {
+			_ = e.srv.Close()
+			close(closed)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close still waiting on a half-closed tunnel")
+		}
+		if n := e.closedCount(reasonShutdown); n != 1 {
+			t.Errorf("shutdown closes counted: %d", n)
 		}
 	})
 	t.Run("forced", func(t *testing.T) {
@@ -1135,16 +1314,33 @@ func TestNewValidates(t *testing.T) {
 		s.cfg.MaxDials != DefaultMaxDials || s.cfg.MaxTunnels != DefaultMaxTunnels || s.cfg.MaxHeadBytes != DefaultMaxHeadBytes {
 		t.Errorf("defaults not applied: %+v", s.cfg)
 	}
+	if s.cfg.PerClientDials != DefaultPerClientDials || s.cfg.MaxConns != DefaultMaxConns ||
+		s.cfg.PerClientConns != DefaultPerClientConns {
+		t.Errorf("defaults not applied: %+v", s.cfg)
+	}
 	if s.retryAfter() != "1" {
 		t.Errorf("retry after %q", s.retryAfter())
 	}
 	_ = s.Close()
 }
 
+func TestConnLimitsFollowTunnelLimits(t *testing.T) {
+	s, err := New(Config{Auth: auth.None{}, Dialer: dialFunc(nil), Metrics: metrics.NewRegistry(),
+		MaxTunnels: 10000, PerClientTunnels: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if s.cfg.MaxConns != 40000 || s.cfg.PerClientConns != 400 {
+		t.Errorf("MaxConns %d, PerClientConns %d", s.cfg.MaxConns, s.cfg.PerClientConns)
+	}
+}
+
 func TestManyTunnelsNoLeak(t *testing.T) {
 	e := newEnv(t, withConfig(func(c *Config) {
 		c.TunnelIdle = 300 * time.Millisecond
 		c.PerClientTunnels = 100
+		c.PerClientDials = 100
 	}))
 	var wg sync.WaitGroup
 	for i := range 30 {
@@ -1191,6 +1387,7 @@ func TestManyTunnelsNoLeak(t *testing.T) {
 	eventually(t, "connections released", func() bool {
 		e.srv.mu.Lock()
 		defer e.srv.mu.Unlock()
-		return len(e.srv.conns) == 0 && len(e.srv.perClient.n) == 0 && e.srv.tunnels.n.Load() == 0 && e.srv.dials.n.Load() == 0
+		return len(e.srv.conns) == 0 && len(e.srv.perClient.n) == 0 && len(e.srv.dialsPer.n) == 0 &&
+			e.srv.tunnels.n.Load() == 0 && e.srv.dials.n.Load() == 0
 	})
 }

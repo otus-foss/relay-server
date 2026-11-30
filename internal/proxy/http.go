@@ -5,9 +5,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,8 +55,9 @@ func (s *Server) serveHTTP(c net.Conn, r io.Reader, req *Request) {
 		}
 	}
 	// The read deadline set for the head still runs: the body must arrive in the same window.
-	body := make([]byte, n)
-	if _, err := io.ReadFull(r, body); err != nil {
+	// Content-Length is the client's claim, so memory grows only with the bytes that arrive.
+	body, err := io.ReadAll(io.LimitReader(r, n))
+	if err != nil || int64(len(body)) != n {
 		s.m.headFailures.Inc()
 		return
 	}
@@ -131,9 +134,13 @@ func (w *responseWriter) bytes(head bool, now time.Time) []byte {
 	if w.tooLarge {
 		status, body = http.StatusInternalServerError, nil
 	} else {
-		for k, vs := range w.header {
+		// Sorted, so values of keys that differ only in case come out in a stable order.
+		for _, k := range slices.Sorted(maps.Keys(w.header)) {
+			vs := w.header[k]
 			if isToken(k) {
-				h[http.CanonicalHeaderKey(k)] = vs
+				// Keys set directly on the map may differ only in case: keep every value.
+				ck := http.CanonicalHeaderKey(k)
+				h[ck] = append(h[ck], vs...)
 			}
 		}
 	}

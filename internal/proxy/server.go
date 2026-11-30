@@ -47,6 +47,7 @@ const (
 	DefaultMaxTunnels       = 4096
 	DefaultMaxConns         = 4 * DefaultMaxTunnels
 	DefaultPerClientConns   = 4 * DefaultPerClientTunnels
+	DefaultPerClientDials   = 4
 	DefaultRetryAfter       = time.Second
 	// lingerTimeout is how long an error response waits for the client to close, so that
 	// closing with unread input does not reset the connection before the client reads the
@@ -98,17 +99,27 @@ type Config struct {
 	// TunnelIdle closes a tunnel when no byte moved in either direction for this long.
 	TunnelIdle time.Duration
 	// PerClientTunnels is the most tunnels one client (IPv4 address or IPv6 /56) may have
-	// open or being opened.
+	// open or being opened. Over it: 429.
+	//
+	// The per-client limits key on the client's IP address. Connections whose remote address is
+	// not an IP address (only possible with a non-TCP listener, which tests use) all share one
+	// key.
 	PerClientTunnels int
+	// PerClientDials is the most authentications, DNS lookups and dials one client may have in
+	// progress at once, so a client aiming at a host that never answers cannot hold many dial
+	// slots for the whole dial timeout. Over it: 429.
+	PerClientDials int
 	// MaxDials is the most authentications, DNS lookups and dials in progress at once.
 	MaxDials int
 	// MaxTunnels is the most tunnels open or being opened at once.
 	MaxTunnels int
 	// MaxConns is the most connections the server holds at once, in any state. Further
-	// connections are closed right after accept.
+	// connections are closed right after accept. Default: the larger of DefaultMaxConns and
+	// 4 × MaxTunnels.
 	MaxConns int
 	// PerClientConns is the most connections one client (IPv4 address or IPv6 /56) holds at
-	// once, in any state, so one client cannot fill MaxConns with idle handshakes.
+	// once, in any state, so one client cannot fill MaxConns with idle handshakes. Default: the
+	// larger of DefaultPerClientConns and 4 × PerClientTunnels.
 	PerClientConns int
 	// RetryAfter is sent with 429, rounded up to whole seconds.
 	RetryAfter time.Duration
@@ -134,10 +145,12 @@ func (c *Config) setDefaults() {
 	setInt(&c.MaxHeadBytes, DefaultMaxHeadBytes)
 	setInt(&c.MaxResponseBytes, DefaultMaxResponseBytes)
 	setInt(&c.PerClientTunnels, DefaultPerClientTunnels)
+	setInt(&c.PerClientDials, DefaultPerClientDials)
 	setInt(&c.MaxDials, DefaultMaxDials)
 	setInt(&c.MaxTunnels, DefaultMaxTunnels)
-	setInt(&c.MaxConns, DefaultMaxConns)
-	setInt(&c.PerClientConns, DefaultPerClientConns)
+	// Derived from the tunnel limits, so raising those alone is not silently capped here.
+	setInt(&c.MaxConns, max(DefaultMaxConns, 4*c.MaxTunnels))
+	setInt(&c.PerClientConns, max(DefaultPerClientConns, 4*c.PerClientTunnels))
 	if c.MaxBodyBytes <= 0 {
 		c.MaxBodyBytes = DefaultMaxBodyBytes
 	}
@@ -160,6 +173,7 @@ type Server struct {
 	cfg       Config
 	m         *counters
 	perClient clientLimiter
+	dialsPer  clientLimiter
 	connsPer  clientLimiter
 	tunnels   gate
 	dials     gate
@@ -189,6 +203,7 @@ func New(cfg Config) (*Server, error) {
 		cfg:       cfg,
 		m:         newCounters(cfg.Metrics),
 		perClient: clientLimiter{max: cfg.PerClientTunnels, n: map[clientkey.Key]int{}},
+		dialsPer:  clientLimiter{max: cfg.PerClientDials, n: map[clientkey.Key]int{}},
 		connsPer:  clientLimiter{max: cfg.PerClientConns, n: map[clientkey.Key]int{}},
 		tunnels:   gate{max: int64(cfg.MaxTunnels)},
 		dials:     gate{max: int64(cfg.MaxDials)},
@@ -225,8 +240,10 @@ func (s *Server) Serve(l net.Listener) error {
 			continue
 		}
 		delay = 0
-		if !s.trackConn(c) {
-			s.m.connsRefused.Inc()
+		if err := s.trackConn(c); err != nil {
+			if errors.Is(err, errConnLimit) {
+				s.m.connsRefused.Inc()
+			}
 			_ = c.Close()
 			continue
 		}
@@ -293,22 +310,30 @@ func (s *Server) trackListener(l net.Listener, add bool) bool {
 	return true
 }
 
+// errConnLimit means a connection was refused at accept because of MaxConns or PerClientConns.
+var errConnLimit = errors.New("proxy: connection limit")
+
 // trackConn registers c and adds it to the wait group, under the same lock Shutdown uses to set
-// closing, so no Add can race with Shutdown's Wait.
-func (s *Server) trackConn(c net.Conn) bool {
+// closing, so no Add can race with Shutdown's Wait. It returns errConnLimit when a connection
+// limit is full and ErrServerClosed when the server is closing.
+func (s *Server) trackConn(c net.Conn) error {
 	key := s.clientKey(c)
 	if !s.connsPer.acquire(key) {
-		return false
+		return errConnLimit
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closing || len(s.conns) >= s.cfg.MaxConns {
+	switch {
+	case s.closing:
 		s.connsPer.release(key)
-		return false
+		return ErrServerClosed
+	case len(s.conns) >= s.cfg.MaxConns:
+		s.connsPer.release(key)
+		return errConnLimit
 	}
 	s.conns[c] = struct{}{}
 	s.wg.Add(1)
-	return true
+	return nil
 }
 
 func (s *Server) untrackConn(c net.Conn) {
@@ -443,44 +468,52 @@ func (s *Server) connect(c net.Conn, clientR io.Reader, req *Request) {
 
 // open takes the tunnel's limit slots, then authenticates and dials. On success it returns the
 // upstream connection and a function that frees the per-client and global tunnel slots; on
-// failure it returns the status and reason with every slot already freed.
+// failure it returns the status and reason with every slot already freed. The dial slots (global
+// and per client) are held through authentication and dial only.
 //
-// Slots are freed with defer, so a panic in the authenticator or the dialer (recovered by
-// serveConn) cannot leak them.
+// Every limit is checked before authentication, so hitting one never spends a token. Slots are
+// freed with defer, so a panic in the authenticator or the dialer (recovered by serveConn) cannot
+// leak them.
 func (s *Server) open(c net.Conn, req *Request, host string) (net.Conn, func(), int, string) {
 	if s.isClosing() {
 		return nil, nil, http.StatusServiceUnavailable, reasonOverloaded
 	}
 	key := s.clientKey(c)
+	opened := false
 	if !s.perClient.acquire(key) {
 		return nil, nil, http.StatusTooManyRequests, reasonRateLimited
 	}
-	if !s.tunnels.acquire() {
-		s.perClient.release(key)
-		return nil, nil, http.StatusServiceUnavailable, reasonOverloaded
-	}
-	release := func() {
-		s.tunnels.release()
-		s.perClient.release(key)
-	}
-	opened := false
 	defer func() {
 		if !opened {
-			release()
+			s.perClient.release(key)
+		}
+	}()
+	if !s.dialsPer.acquire(key) {
+		return nil, nil, http.StatusTooManyRequests, reasonRateLimited
+	}
+	defer s.dialsPer.release(key)
+	if !s.tunnels.acquire() {
+		return nil, nil, http.StatusServiceUnavailable, reasonOverloaded
+	}
+	defer func() {
+		if !opened {
+			s.tunnels.release()
 		}
 	}()
 	if !s.dials.acquire() {
 		return nil, nil, http.StatusServiceUnavailable, reasonOverloaded
 	}
-	up, status, reason := func() (net.Conn, int, string) {
-		defer s.dials.release()
-		return s.authAndDial(req, host)
-	}()
+	defer s.dials.release()
+
+	up, status, reason := s.authAndDial(req, host)
 	if up == nil {
 		return nil, nil, status, reason
 	}
 	opened = true
-	return up, release, status, reason
+	return up, func() {
+		s.tunnels.release()
+		s.perClient.release(key)
+	}, status, reason
 }
 
 // authAndDial checks the credential, strictly before any DNS lookup or dial, then dials.
@@ -591,7 +624,7 @@ func (g *gate) acquire() bool {
 
 func (g *gate) release() { g.n.Add(-1) }
 
-// clientLimiter counts tunnels per client key.
+// clientLimiter counts tunnels, dials or connections per client key.
 type clientLimiter struct {
 	mu  sync.Mutex
 	n   map[clientkey.Key]int
