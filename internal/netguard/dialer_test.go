@@ -21,7 +21,7 @@ type fakeResolver struct {
 	names []string
 }
 
-func (r *fakeResolver) LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error) {
+func (r *fakeResolver) LookupNetIP(ctx context.Context, _, host string) ([]netip.Addr, error) {
 	r.calls.Add(1)
 	r.names = append(r.names, host)
 	if r.block {
