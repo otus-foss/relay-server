@@ -17,7 +17,7 @@ var _ auth.Authenticator = (*Issuer)(nil)
 // token. It returns nil only after the nonce is durably recorded as spent under the token's key,
 // so of two concurrent calls with the same token exactly one succeeds. It returns
 // auth.ErrUnauthorized for a missing, malformed, unknown-key, badly signed or spent token, and
-// auth.ErrUnavailable when the spent-nonce store fails or is full.
+// auth.ErrUnavailable when the spent-nonce store fails or is full, or the Issuer is closed.
 func (i *Issuer) Authenticate(_ context.Context, value string) error {
 	raw, err := ParseAuthorization(value)
 	if err != nil {
@@ -29,7 +29,12 @@ func (i *Issuer) Authenticate(_ context.Context, value string) error {
 		i.m.refuse(reasonMalformed)
 		return auth.ErrUnauthorized
 	}
-	k := i.verifyingKey(i.st.Load(), tok.KeyID, i.now())
+	st := i.st.Load()
+	if st.closed {
+		i.m.refuse(reasonUnavailable)
+		return auth.ErrUnavailable
+	}
+	k := i.verifyingKey(st, tok.KeyID, i.now())
 	if k == nil {
 		i.m.refuse(reasonUnknownKey)
 		return auth.ErrUnauthorized

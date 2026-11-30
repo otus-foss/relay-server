@@ -21,8 +21,11 @@ import (
 //	POST /v1/token-batch
 //	GET  /v1/pow-challenge
 //
-// Other paths answer 404 and other methods 405. Clients are counted by r.RemoteAddr.
-func (i *Issuer) Handler() http.Handler {
+// Other paths answer 404 and other methods 405. Clients are counted by r.RemoteAddr. After Close
+// the directory and issuance answer 503. Every call returns the same handler.
+func (i *Issuer) Handler() http.Handler { return i.handler }
+
+func (i *Issuer) newHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+DirectoryPath, i.serveDirectory)
 	mux.HandleFunc("POST "+TokenRequestPath, i.serveTokenRequest)
@@ -32,10 +35,16 @@ func (i *Issuer) Handler() http.Handler {
 }
 
 func (i *Issuer) serveDirectory(w http.ResponseWriter, _ *http.Request) {
+	st := i.st.Load()
+	if st.closed {
+		// An empty directory would be cached for an hour.
+		i.unavailable(w, time.Minute, reasonBusy)
+		return
+	}
 	h := w.Header()
 	h.Set("Content-Type", MediaIssuerDirectory)
 	h.Set("Cache-Control", "max-age=3600")
-	_, _ = w.Write(i.st.Load().directory)
+	_, _ = w.Write(st.directory)
 }
 
 // PoWChallenge is the JSON body of GET /v1/pow-challenge.
@@ -56,8 +65,13 @@ func (i *Issuer) servePoWChallenge(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(append(b, '\n'))
 }
 
+// maxTokenRequestBody is the body limit of POST /token-request. It is well above
+// TokenRequestSize, so that a body of the wrong size is read and answered 422 (RFC 9578 section
+// 6.2); only a body over this limit is 413.
+const maxTokenRequestBody = 4096
+
 func (i *Issuer) serveTokenRequest(w http.ResponseWriter, r *http.Request) {
-	body, status := readBody(w, r, MediaTokenRequest, TokenRequestSize)
+	body, status := readBody(w, r, MediaTokenRequest, maxTokenRequestBody)
 	if status != 0 {
 		i.fail(w, status, reasonBadRequest)
 		return

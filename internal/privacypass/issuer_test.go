@@ -426,10 +426,10 @@ func TestAuthenticate(t *testing.T) {
 		t.Fatal("Challenges shares its slice")
 	}
 
-	// A closed store answers unavailable.
+	// A closed Issuer answers unavailable, so clients keep their tokens.
 	t4 := e.token()
 	_ = e.iss.Close()
-	if err := e.iss.Authenticate(ctx, t4.AuthorizationValue()); !errors.Is(err, auth.ErrUnauthorized) {
+	if err := e.iss.Authenticate(ctx, t4.AuthorizationValue()); !errors.Is(err, auth.ErrUnavailable) {
 		t.Fatalf("after close: %v", err)
 	}
 }

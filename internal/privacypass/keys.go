@@ -104,8 +104,9 @@ func parseKeyFileName(name string) (time.Time, bool) {
 	return time.Unix(v, 0), true
 }
 
-// loadKeys reads every key file in dir, sorted by not-before, oldest first.
-func loadKeys(dir string) ([]*key, error) {
+// loadKeys reads every key file in dir, sorted by not-before, oldest first. With skipGone, a key
+// file that disappears between listing and reading (retired by a running relay) is skipped.
+func loadKeys(dir string, skipGone bool) ([]*key, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -118,6 +119,9 @@ func loadKeys(dir string) ([]*key, error) {
 		}
 		path := filepath.Join(dir, e.Name())
 		k, err := readKeyFile(path, nb)
+		if skipGone && errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
@@ -263,13 +267,48 @@ func (s schedule) issuing(keys []*key, now time.Time) *key {
 	return nil
 }
 
-// published returns the keys the directory lists at now, newest first, at most MaxPublished. A
-// client uses the first one whose not-before has passed (RFC 9578 section 4), which is the issuing
-// key.
-func (s schedule) published(keys []*key, now time.Time) []*key {
+// listed returns the keys the mirror lists at now, newest first, at most MaxPublished; the
+// directory lists those of them that are published (see published), so it never names a key the
+// mirror lacks. live are the live keys at now, oldest first.
+//
+// Normally these are the next key, the issuing key and the previous key, which is all of live.
+// When more keys are live (after a clock step back made an extra key), they are picked in this
+// order: the newest key that has started (the issuing key), the nearest key that has not started
+// (the next key), the older started keys newest first (they still verify tokens clients hold),
+// then the later keys that have not started.
+func (s schedule) listed(live []*key, now time.Time) []*key {
+	var started, ahead []*key // newest first, nearest first
+	for i := len(live) - 1; i >= 0; i-- {
+		if k := live[i]; !k.notBefore.After(now) {
+			started = append(started, k)
+		}
+	}
+	for _, k := range live {
+		if k.notBefore.After(now) {
+			ahead = append(ahead, k)
+		}
+	}
+	var pick []*key
+	if len(started) > 0 {
+		pick = append(pick, started[0])
+		started = started[1:]
+	}
+	if len(ahead) > 0 {
+		pick = append(pick, ahead[0])
+		ahead = ahead[1:]
+	}
+	pick = append(pick, started...)
+	pick = append(pick, ahead...)
+	pick = pick[:min(len(pick), MaxPublished)]
+	sort.Slice(pick, func(i, j int) bool { return pick[i].notBefore.After(pick[j].notBefore) })
+	return pick
+}
+
+// published returns the keys of listed (newest first) that the directory names at now. A client
+// uses the first one whose not-before has passed (RFC 9578 section 4), which is the issuing key.
+func (s schedule) published(listed []*key, now time.Time) []*key {
 	var out []*key
-	for i := len(keys) - 1; i >= 0 && len(out) < MaxPublished; i-- {
-		k := keys[i]
+	for _, k := range listed {
 		if !now.Before(s.publishedAt(k)) && now.Before(s.retiresAt(k)) {
 			out = append(out, k)
 		}

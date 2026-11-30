@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -45,7 +46,7 @@ type Config struct {
 	// the origin_info of the fixed TokenChallenge.
 	PublicName string
 	// KeyDir holds the issuer keys and spent-nonce stores (RELAY_KEY_DIR). Only one relay may
-	// use a directory.
+	// use a directory: New locks it (KeyDir/.lock) and fails when another Issuer holds it.
 	KeyDir string
 	// Rotation is the rotation period P (RELAY_KEY_ROTATION). It must be longer than
 	// PublishAhead. Zero means DefaultRotation.
@@ -153,10 +154,13 @@ type Issuer struct {
 	pow             *pow
 	limit           *limiter
 	m               issuerMetrics
+	handler         http.Handler
 
-	mu   sync.Mutex // serializes Maintain and Close
-	keys []*key     // every key on disk with an open store, oldest first
-	st   atomic.Pointer[state]
+	mu     sync.Mutex // serializes Maintain, MirrorDocument and Close
+	keys   []*key     // every key on disk with an open store, oldest first
+	lock   *os.File   // holds the key dir lock until Close
+	closed bool       // set by Close; nothing opens or changes keys afterwards
+	st     atomic.Pointer[state]
 }
 
 // state is an immutable snapshot of the keys, swapped on every Maintain. Requests pick their key
@@ -166,6 +170,7 @@ type state struct {
 	live       []*key // keys that have not retired and have an open store, oldest first
 	directory  []byte
 	challenges []string
+	closed     bool // the Issuer is closed: requests get 503 and ErrUnavailable
 }
 
 // issuingKey returns the key that issues at now, or nil.
@@ -208,14 +213,42 @@ func (m issuerMetrics) refuse(reason string) {
 		"Privacy Pass issuance and redemption requests refused, by reason.", "reason", reason).Inc()
 }
 
-// New loads or creates the keys in cfg.KeyDir, brings the schedule up to date and opens the
-// spent-nonce stores. Call Run to keep the schedule going and Close when done.
+// errDirLocked is returned by New when another Issuer holds the key dir.
+var errDirLocked = errors.New("privacypass: another relay is using RELAY_KEY_DIR")
+
+// lockFileName is the lock file in the key dir. New holds an exclusive flock(2) on it until Close.
+const lockFileName = ".lock"
+
+// lockKeyDir opens and locks the key dir's lock file. It is the first thing New does in the key
+// dir, so a second Issuer fails before it changes anything there.
+func lockKeyDir(dir string) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, lockFileName), os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // the configured key dir
+	if err != nil {
+		return nil, fmt.Errorf("privacypass: key dir lock: %w", err)
+	}
+	if err := tryLock(f); err != nil {
+		_ = f.Close()
+		if errors.Is(err, errDirLocked) {
+			return nil, fmt.Errorf("%w (%s)", errDirLocked, dir)
+		}
+		return nil, fmt.Errorf("privacypass: key dir lock: %w", err)
+	}
+	return f, nil
+}
+
+// New locks cfg.KeyDir, loads or creates the keys in it, brings the schedule up to date and opens
+// the spent-nonce stores. It fails when another Issuer, in this process or another, uses the
+// directory. Call Run to keep the schedule going and Close when done.
 func New(cfg Config) (*Issuer, error) {
 	if err := cfg.setDefaults(); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(cfg.KeyDir, 0o700); err != nil {
 		return nil, fmt.Errorf("privacypass: key dir: %w", err)
+	}
+	lock, err := lockKeyDir(cfg.KeyDir)
+	if err != nil {
+		return nil, err
 	}
 	if fi, err := os.Stat(cfg.KeyDir); err == nil && fi.Mode().Perm()&0o077 != 0 {
 		cfg.Logger.Warn("privacypass: key dir is accessible to group or others; restrict it to the relay user (chmod 700)",
@@ -224,6 +257,7 @@ func New(cfg Config) (*Issuer, error) {
 	ch := TokenChallenge(cfg.PublicName)
 	i := &Issuer{
 		cfg:             cfg,
+		lock:            lock,
 		sched:           schedule{period: cfg.Rotation},
 		challenge:       ch,
 		challengeDigest: sha256.Sum256(ch),
@@ -238,9 +272,11 @@ func New(cfg Config) (*Issuer, error) {
 	if cfg.IssuancePerDay > 0 {
 		i.limit = newLimiter(cfg.IssuancePerDay, cfg.LimitTableSize)
 	}
+	i.handler = i.newHandler()
 	removeTempFiles(cfg.KeyDir)
-	keys, err := loadKeys(cfg.KeyDir)
+	keys, err := loadKeys(cfg.KeyDir, false)
 	if err != nil {
+		_ = i.Close()
 		return nil, fmt.Errorf("privacypass: load keys: %w", err)
 	}
 	i.keys = keys
@@ -253,7 +289,8 @@ func New(cfg Config) (*Issuer, error) {
 }
 
 // Run checks the key schedule every minute until ctx ends. Errors are logged; a failed check is
-// retried on the next tick.
+// retried on the next tick. Close may be called before or after Run returns: once the Issuer is
+// closed, the remaining ticks do nothing.
 func (i *Issuer) Run(ctx context.Context) error {
 	t := time.NewTicker(maintainEvery)
 	defer t.Stop()
@@ -283,10 +320,13 @@ var errNoKeyFits = errors.New("privacypass: no key in the key dir fits the curre
 //
 // When keys exist but none fits the current time, it changes nothing and returns errNoKeyFits,
 // unless Config.AllowKeyReset is set. Keys starting more than one period ahead are ignored (and
-// logged once each).
+// logged once each). After Close it does nothing.
 func (i *Issuer) Maintain() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.closed {
+		return nil
+	}
 	now := i.now()
 	i.pow.prune(now)
 	if i.limit != nil {
@@ -339,15 +379,18 @@ func (i *Issuer) Maintain() error {
 	}
 
 	// The next key, made as soon as the current one issues so the operator can put it in the
-	// mirror well before the directory names it.
+	// mirror well before the directory names it. It is needed unless a later key starts by the
+	// end of the current key's issuing period. How many keys are live does not matter: listed
+	// keeps the directory and the mirror at MaxPublished.
+	end := cur.notBefore.Add(i.cfg.Rotation)
 	hasNext := false
 	for _, k := range live {
-		if k.notBefore.After(cur.notBefore) {
+		if k.notBefore.After(cur.notBefore) && !k.notBefore.After(end) {
 			hasNext = true
 		}
 	}
-	if !hasNext && len(live) < MaxPublished {
-		if _, err := i.addKey(cur.notBefore.Add(i.cfg.Rotation)); err != nil {
+	if !hasNext {
+		if _, err := i.addKey(end); err != nil {
 			i.publish(now)
 			return err
 		}
@@ -467,7 +510,7 @@ func (i *Issuer) retire(k *key) error {
 // publish builds and swaps in a new snapshot.
 func (i *Issuer) publish(now time.Time) {
 	live := i.sched.live(i.keys, now)
-	pub := i.sched.published(live, now)
+	pub := i.sched.published(i.sched.listed(live, now), now)
 	st := &state{}
 	for _, k := range live {
 		if k.store != nil {
@@ -524,33 +567,46 @@ func directoryJSON(keys []*key, batchMax int) []byte {
 // DirectoryJSON returns the issuer directory as served now.
 func (i *Issuer) DirectoryJSON() []byte { return i.st.Load().directory }
 
-// MirrorDocument returns the key mirror document: the issuer directory format, listing every key
-// that has not retired, including the next key before the directory publishes it. The operator
-// puts it at the mirror URL (RELAY_KEY_MIRROR) whenever it changes, which is once per rotation
-// period, as soon as the next key exists.
+// MirrorDocument returns the key mirror document: the issuer directory format, listing the keys
+// the directory names now and the next key before the directory publishes it, at most
+// MaxPublished (see schedule.listed), so the directory never names a key the mirror lacks. The
+// operator puts it at the mirror URL (RELAY_KEY_MIRROR) whenever it changes, which is once per
+// rotation period, as soon as the next key exists. It returns nil after Close.
 func (i *Issuer) MirrorDocument() []byte {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.closed {
+		return nil
+	}
 	return mirrorJSON(i.sched, i.keys, i.now(), i.cfg.BatchMax)
 }
 
 func mirrorJSON(s schedule, keys []*key, now time.Time, batchMax int) []byte {
-	live := s.live(keys, now)
-	out := make([]*key, 0, len(live))
-	for j := len(live) - 1; j >= 0; j-- {
-		out = append(out, live[j])
-	}
-	return directoryJSON(out, batchMax)
+	return directoryJSON(s.listed(s.live(keys, now), now), batchMax)
 }
 
-// ExportMirror reads the keys in cfg.KeyDir without changing anything and returns the key mirror
-// document (see MirrorDocument). It is safe to run while the relay runs. It does not make keys:
-// start the relay once first.
+// ExportMirror reads the keys in cfg.KeyDir and returns the key mirror document (see
+// MirrorDocument). It only reads: it takes no lock, makes, changes or removes no file, and skips a
+// key file that disappears while it reads (a key the relay retires). It is safe to run while the
+// relay runs. Only KeyDir, Rotation, BatchMax and Now of cfg are used; the zero values take the
+// same defaults as in New. It does not make keys: start the relay once first.
 func ExportMirror(cfg Config) ([]byte, error) {
-	if err := cfg.setDefaults(); err != nil {
-		return nil, err
+	if cfg.KeyDir == "" {
+		return nil, errors.New("privacypass: key dir is required")
 	}
-	keys, err := loadKeys(cfg.KeyDir)
+	if cfg.Rotation == 0 {
+		cfg.Rotation = DefaultRotation
+	}
+	if cfg.BatchMax == 0 {
+		cfg.BatchMax = DefaultBatchMax
+	}
+	if cfg.Rotation <= PublishAhead || cfg.BatchMax < 1 || cfg.BatchMax > MaxBatchLimit {
+		return nil, errors.New("privacypass: bad rotation or batch max")
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	keys, err := loadKeys(cfg.KeyDir, true)
 	if err != nil {
 		return nil, fmt.Errorf("privacypass: load keys: %w", err)
 	}
@@ -562,17 +618,29 @@ func ExportMirror(cfg Config) ([]byte, error) {
 	return mirrorJSON(s, keys, now, cfg.BatchMax), nil
 }
 
-// Close closes the spent-nonce stores. The Issuer must not be used afterwards.
+// Close closes the spent-nonce stores and releases the key dir. Calling it again does nothing.
+// It may be called before or after Run returns and while requests are in flight: from then on
+// Authenticate returns auth.ErrUnavailable, the handler answers 503, and Maintain and
+// MirrorDocument do nothing, so no store is opened again.
 func (i *Issuer) Close() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.closed {
+		return nil
+	}
+	i.closed = true
+	// Requests that loaded the old snapshot may still reach a store; a closed store answers
+	// with an error, which they turn into 503 or ErrUnavailable.
+	i.st.Store(&state{closed: true, directory: directoryJSON(nil, i.cfg.BatchMax)})
 	var errs []error
 	for _, k := range i.keys {
 		if k.store != nil {
 			errs = append(errs, k.store.close())
 		}
 	}
-	i.st.Store(&state{directory: directoryJSON(nil, i.cfg.BatchMax)})
+	if i.lock != nil {
+		errs = append(errs, i.lock.Close())
+	}
 	return errors.Join(errs...)
 }
 

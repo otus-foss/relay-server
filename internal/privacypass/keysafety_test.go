@@ -377,3 +377,92 @@ func TestLimiterCheck(t *testing.T) {
 		t.Fatal("check on a full table")
 	}
 }
+
+// A small step back of the clock makes an extra key. The next key must still be made as soon as
+// the current one issues, and the directory and the mirror stay at three keys, the directory
+// naming only keys the mirror names.
+func TestNextKeyAfterClockStepBack(t *testing.T) {
+	e := newTestEnv(t, nil)
+	P := DefaultRotation
+	ctx := context.Background()
+	check := func(at time.Time) (dir, mirror []int64) {
+		t.Helper()
+		e.clock.Set(at)
+		if err := e.iss.Maintain(); err != nil {
+			t.Fatal(err)
+		}
+		dir = notBefores(directoryOf(t, e.iss.DirectoryJSON()))
+		mirror = notBefores(directoryOf(t, e.iss.MirrorDocument()))
+		if len(dir) > MaxPublished || len(mirror) > MaxPublished {
+			t.Fatalf("at %v: directory %v, mirror %v", at.Sub(testEpoch), dir, mirror)
+		}
+		in := map[int64]bool{}
+		for _, nb := range mirror {
+			in[nb] = true
+		}
+		for _, nb := range dir {
+			if !in[nb] {
+				t.Fatalf("at %v: directory %v names a key the mirror %v lacks", at.Sub(testEpoch), dir, mirror)
+			}
+		}
+		if e.iss.issuingKey(e.iss.st.Load(), at) == nil {
+			t.Fatalf("at %v: no issuing key", at.Sub(testEpoch))
+		}
+		return dir, mirror
+	}
+	// The clock steps back an hour right after the first start: key 0 has not started, so a key
+	// issues at once (E).
+	stepBack := testEpoch.Add(-time.Hour)
+	check(stepBack)
+	tokE := e.token()
+	if e.issuerKey().NotBefore != stepBack.Unix() {
+		t.Fatal("no extra key after the step back")
+	}
+	check(testEpoch)
+	// Key 1 issues: E, key 0 and key 1 are live, and key 2 must be made now, not when E retires.
+	T := func(n int) int64 { return testEpoch.Add(time.Duration(n) * P).Unix() }
+	dir, mirror := check(testEpoch.Add(P))
+	files, _ := keyFiles(t, e.cfg.KeyDir)
+	if !eq(files, []int64{stepBack.Unix(), T(0), T(1), T(2)}) {
+		t.Fatalf("files %v", files)
+	}
+	if !eq(mirror, []int64{T(2), T(1), T(0)}) || !eq(dir, []int64{T(1), T(0)}) {
+		t.Fatalf("directory %v, mirror %v", dir, mirror)
+	}
+	// E is no longer listed but still verifies until it retires.
+	if err := e.iss.Authenticate(ctx, tokE.AuthorizationValue()); err != nil {
+		t.Fatalf("token of the extra key: %v", err)
+	}
+	// Key 2 is published two days ahead.
+	if dir, _ := check(testEpoch.Add(2*P - PublishAhead)); !eq(dir, []int64{T(2), T(1), T(0)}) {
+		t.Fatalf("directory %v", dir)
+	}
+	check(testEpoch.Add(2*P - time.Hour))
+	if files, _ := keyFiles(t, e.cfg.KeyDir); !eq(files, []int64{T(0), T(1), T(2)}) {
+		t.Fatalf("files after E retired: %v", files)
+	}
+	if dir, mirror := check(testEpoch.Add(2 * P)); !eq(dir, []int64{T(2), T(1)}) || !eq(mirror, []int64{T(3), T(2), T(1)}) {
+		t.Fatalf("directory %v, mirror %v", dir, mirror)
+	}
+}
+
+// listed keeps the issuing key and the next key whatever else is live.
+func TestListed(t *testing.T) {
+	s := schedule{period: DefaultRotation}
+	P := DefaultRotation
+	mk := func(nb time.Time) *key { return &key{notBefore: nb} }
+	now := testEpoch
+	old2, old1, cur := mk(now.Add(-2*time.Hour)), mk(now.Add(-time.Hour)), mk(now)
+	next, later := mk(now.Add(P/2)), mk(now.Add(P))
+	got := s.listed([]*key{old2, old1, cur, next, later}, now)
+	if len(got) != 3 || got[0] != next || got[1] != cur || got[2] != old1 {
+		t.Fatal("listed")
+	}
+	got = s.listed([]*key{cur, next, later}, now)
+	if len(got) != 3 || got[0] != later || got[1] != next || got[2] != cur {
+		t.Fatal("listed ahead")
+	}
+	if len(s.listed(nil, now)) != 0 {
+		t.Fatal("listed empty")
+	}
+}

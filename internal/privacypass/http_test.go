@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -174,7 +175,10 @@ func TestIssuanceErrors(t *testing.T) {
 		{"bad content type", "POST", TokenRequestPath, "a/b; =", one, 415},
 		{"short", "POST", TokenRequestPath, MediaTokenRequest, one[:100], 422},
 		{"empty", "POST", TokenRequestPath, MediaTokenRequest, nil, 422},
-		{"long", "POST", TokenRequestPath, MediaTokenRequest, append(one, 0), 413},
+		{"long", "POST", TokenRequestPath, MediaTokenRequest, append(one, 0), 422},
+		{"twice", "POST", TokenRequestPath, MediaTokenRequest, append(one, one...), 422},
+		{"at the body limit", "POST", TokenRequestPath, MediaTokenRequest, make([]byte, maxTokenRequestBody), 422},
+		{"over the body limit", "POST", TokenRequestPath, MediaTokenRequest, make([]byte, maxTokenRequestBody+1), 413},
 		{"huge", "POST", TokenRequestPath, MediaTokenRequest, make([]byte, 70000), 413},
 		{"wrong token type", "POST", TokenRequestPath, MediaTokenRequest, wrongType, 422},
 		{"unknown key id", "POST", TokenRequestPath, MediaTokenRequest, wrongKey, 422},
@@ -420,8 +424,40 @@ func TestNoIssuingKey(t *testing.T) {
 	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 503 || res.hdr.Get("Retry-After") != "60" {
 		t.Fatalf("closed: %d, Retry-After %q", res.code, res.hdr.Get("Retry-After"))
 	}
-	if res := e.do("GET", DirectoryPath, "", nil, nil); res.code != 200 || len(directoryOf(t, res.body).TokenKeys) != 0 {
-		t.Fatal("closed directory")
+	// A closed relay must not hand out an empty directory that clients cache for an hour.
+	if res := e.do("GET", DirectoryPath, "", nil, nil); res.code != 503 || res.hdr.Get("Retry-After") != "60" ||
+		res.hdr.Get("Cache-Control") != "no-store" {
+		t.Fatalf("closed directory: %d %v", res.code, res.hdr)
+	}
+}
+
+// A body without Content-Length (chunked) is limited while it is read.
+func TestIssuanceChunkedBody(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.BatchMax = 2 })
+	reqs, _ := e.requests(1)
+	for _, c := range []struct {
+		name, path, ctype string
+		body              []byte
+		want              int
+	}{
+		{"token-request at size", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), 200},
+		{"token-request wrong size", TokenRequestPath, MediaTokenRequest, make([]byte, 300), 422},
+		{"token-request over limit", TokenRequestPath, MediaTokenRequest, make([]byte, maxTokenRequestBody+1), 413},
+		{"batch over limit", BatchPath, MediaBatchRequest, make([]byte, 2+2*TokenRequestSize+1), 413},
+	} {
+		r := httptest.NewRequest("POST", c.path, struct{ io.Reader }{bytes.NewReader(c.body)})
+		r.ContentLength = -1
+		r.RemoteAddr = testRemote
+		r.Header.Set("Content-Type", c.ctype)
+		r.Header.Set(PoWHeader, e.powHeader()[PoWHeader])
+		w := httptest.NewRecorder()
+		e.iss.Handler().ServeHTTP(w, r)
+		if w.Code != c.want {
+			t.Errorf("%s: %d, want %d", c.name, w.Code, c.want)
+		}
+	}
+	if e.iss.Handler() != e.iss.Handler() {
+		t.Fatal("Handler builds a new mux per call")
 	}
 }
 

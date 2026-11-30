@@ -7,8 +7,10 @@
 //
 // Operations: an Issuer owns its key directory. Two relays must never share one: they would
 // keep separate spent-nonce stores (so a token could be spent once on each) and rotate keys
-// independently. The stores are locked while open, so a second Issuer on the same directory fails
-// to start. When the next key is made (as soon as the current key starts issuing), the operator
+// independently. New takes an exclusive flock(2) on KeyDir/.lock before it touches anything in the
+// directory and holds it until Close, so a second Issuer on the same directory fails to start
+// without changing it ("another relay is using RELAY_KEY_DIR"). ExportMirror only reads and takes
+// no lock. When the next key is made (as soon as the current key starts issuing), the operator
 // has until two days before its not-before to publish MirrorDocument (or ExportMirror) at the key
 // mirror; the directory names the key only from then on.
 //
