@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"strings"
+	"unicode"
 )
 
 // Static admits `Proxy-Authorization: Bearer <secret>` for any of a fixed list of secrets. The
@@ -15,7 +16,9 @@ type Static struct {
 	digests [][sha256.Size]byte
 }
 
-// NewStatic returns a Static for secrets. It needs at least one secret and no empty ones.
+// NewStatic returns a Static for secrets. It needs at least one secret, and each must be
+// non-empty and free of whitespace and control characters: such a secret could never arrive in a
+// Bearer credential, so it is a configuration mistake.
 func NewStatic(secrets []string) (*Static, error) {
 	if len(secrets) == 0 {
 		return nil, errors.New("auth: static mode needs at least one secret")
@@ -24,6 +27,10 @@ func NewStatic(secrets []string) (*Static, error) {
 	for i, secret := range secrets {
 		if secret == "" {
 			return nil, errors.New("auth: static secrets must not be empty")
+		}
+		if strings.IndexFunc(secret, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+			// The error never quotes the secret.
+			return nil, errors.New("auth: static secrets must not contain whitespace or control characters")
 		}
 		s.digests[i] = sha256.Sum256([]byte(secret))
 	}

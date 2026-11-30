@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -13,6 +14,19 @@ func TestNewStatic(t *testing.T) {
 	}
 	if _, err := NewStatic([]string{"a", ""}); err == nil {
 		t.Error("empty secret accepted")
+	}
+	for _, bad := range []string{"a b", "a\tb", " ab", "ab\n", "a\x00b", "a\x7fb", "a\u00a0b", "a\u2028b"} {
+		_, err := NewStatic([]string{"ok", bad})
+		if err == nil {
+			t.Errorf("%q accepted", bad)
+			continue
+		}
+		if strings.Contains(err.Error(), bad) {
+			t.Errorf("error quotes the secret: %v", err)
+		}
+	}
+	if _, err := NewStatic([]string{"tok-\u00e9_~+/="}); err != nil {
+		t.Errorf("printable secret refused: %v", err)
 	}
 }
 
