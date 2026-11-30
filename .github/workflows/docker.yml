@@ -1,0 +1,263 @@
+name: docker
+
+# Builds the image and scans it on every pull request. On pushes to main and on version tags it
+# also publishes the image for amd64 and arm64 to ghcr.io, signs it with cosign (keyless) and
+# attaches an SBOM attestation. docs/self-hosting.md shows how to verify the signature.
+#
+# Who may publish is decided by repository settings, not by this file: a tag carries its own
+# copy of this file. docs/releasing.md lists the settings.
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+
+permissions: {}
+
+concurrency:
+  group: docker-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/otus-foss/relay-server
+  HADOLINT_VERSION: 2.15.1
+  HADOLINT_SHA256: c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507
+  TRIVY_VERSION: v0.76.2
+  COSIGN_VERSION: v3.1.5
+  SYFT_VERSION: v1.57.2
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint the Dockerfile
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/hadolint" \
+            "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-linux-x86_64"
+          echo "${HADOLINT_SHA256}  $RUNNER_TEMP/hadolint" | sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/hadolint"
+          "$RUNNER_TEMP/hadolint" Dockerfile
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build for the scan
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: relay-server:scan
+          build-args: VERSION=scan
+          provenance: false
+          sbom: false
+      - name: The image runs
+        run: docker run --rm relay-server:scan version
+      - name: Scan with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: relay-server:scan
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+  publish:
+    if: github.event_name == 'push'
+    needs: scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The environment's rules (reviewers, and which branches and tags may deploy) live in the
+    # repository settings: docs/releasing.md.
+    environment: release
+    permissions:
+      contents: read
+      packages: write # push the image, its signature and its attestation
+      id-token: write # keyless signing with the workflow's identity
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # all tags, to find the newest release
+          persist-credentials: false
+      # A tag on a branch that was never reviewed must not become a signed image. This catches
+      # mistakes only: whoever can push a tag can also change this file in the tagged commit.
+      - name: The commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - name: Version
+        id: version
+        run: |
+          latest=false
+          minor=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="$GITHUB_REF_NAME"
+            # The trigger takes every tag that starts with v and a digit. Only a semantic
+            # version becomes an image.
+            semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$'
+            if ! [[ "$version" =~ $semver ]]; then
+              echo "::error::$version is not a version such as v1.2.3 or v1.2.3-rc.1"
+              exit 1
+            fi
+            # `latest` and `1.2` must never move back. A fix for an older release line is not
+            # the newest release, and pre-releases never get either tag.
+            stable="$(git tag --list 'v[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true)"
+            if [ "$(sort -V <<< "$stable" | tail -n 1)" = "$version" ]; then
+              latest=true
+            fi
+            line="${version%.*}." # v1.2.
+            if [ "$(awk -v p="$line" 'index($0, p) == 1' <<< "$stable" | sort -V | tail -n 1)" = "$version" ]; then
+              minor=true
+            fi
+          else
+            version="sha-${GITHUB_SHA::7}"
+          fi
+          {
+            echo "version=$version"
+            echo "latest=$latest"
+            echo "minor=$minor"
+          } >> "$GITHUB_OUTPUT"
+      # No QEMU: the Dockerfile cross-compiles, and its final stage only copies files.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          # On main: main and sha-<short>. On v1.2.3: 1.2.3, plus 1.2 if it is the newest 1.2.x,
+          # plus latest if it is the newest release of all. On v1.2.3-rc.1: 1.2.3-rc.1 only.
+          # sha-<short> comes from main alone, so a tag run and a main run never both write it.
+          flavor: latest=false
+          tags: |
+            type=ref,event=branch
+            type=sha,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.version.outputs.minor }}
+            type=raw,value=latest,enable=${{ steps.version.outputs.latest }}
+          # GitHub reports the license as AGPL-3.0; say "or later" as the source files do.
+          labels: |
+            org.opencontainers.image.title=Otus relay server
+            org.opencontainers.image.description=Blind HTTPS CONNECT relay that hides the IP address of Otus Mail users from image hosts
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Pushed by digest, without a tag. No tag moves until this exact image passed the scan
+      # and is signed.
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.version.outputs.version }}
+          provenance: mode=max
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      # The scan job above scanned an amd64 build of the same commit. This scans what was
+      # pushed, for both platforms.
+      - name: Find the image of each platform
+        id: platform
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect --raw "${IMAGE}@${DIGEST}" > "$RUNNER_TEMP/index.json"
+          for arch in amd64 arm64; do
+            digest="$(jq -r --arg arch "$arch" \
+              '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch) | .digest' \
+              "$RUNNER_TEMP/index.json")"
+            if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::${DIGEST} has no single linux/${arch} image"
+              exit 1
+            fi
+            echo "${arch}=${digest}" >> "$GITHUB_OUTPUT"
+          done
+      - name: Scan the pushed amd64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/amd64
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.IMAGE }}@${{ steps.platform.outputs.amd64 }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - name: Scan the pushed arm64 image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: linux/arm64
+        with:
+          version: ${{ env.TRIVY_VERSION }}
+          image-ref: ${{ env.IMAGE }}@${{ steps.platform.outputs.arm64 }}
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      - id: syft
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          syft-version: ${{ env.SYFT_VERSION }}
+      - name: Attach the SBOM
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          # One SBOM per platform, both attested to the multi-platform image.
+          for arch in amd64 arm64; do
+            "$SYFT" scan "registry:${IMAGE}@${DIGEST}" --platform "linux/${arch}" \
+              --output "spdx-json=${RUNNER_TEMP}/sbom-${arch}.spdx.json"
+            cosign attest --yes --type spdxjson \
+              --predicate "${RUNNER_TEMP}/sbom-${arch}.spdx.json" "${IMAGE}@${DIGEST}"
+          done
+      # Last, so that a tag only ever names a scanned and signed image.
+      - name: Tag the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          tags=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then
+              tags+=(--tag "$tag")
+            fi
+          done <<< "$TAGS"
+          if [ "${#tags[@]}" -eq 0 ]; then
+            echo "::error::no tags for this image"
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${IMAGE}@${DIGEST}"
+          # The tags must name the signed digest, not a copy with another digest.
+          while IFS= read -r tag; do
+            if [ -z "$tag" ]; then
+              continue
+            fi
+            got="$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)"
+            if [ "$got" != "$DIGEST" ]; then
+              echo "::error::$tag names $got, not the signed $DIGEST"
+              exit 1
+            fi
+          done <<< "$TAGS"
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo '### Published'
+            echo '```'
+            echo "${IMAGE}@${DIGEST}"
+            echo "$TAGS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

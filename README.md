@@ -8,8 +8,11 @@ tokens, cookies or images.
 Using a relay is optional in the app. You can use the default Otus relay, or run your own with this
 repository.
 
+- [Self-hosting](docs/self-hosting.md): run a relay with Docker Compose or systemd.
+- [Configuration](docs/configuration.md): every setting.
+- [Threat model](docs/threat-model.md): what the relay hides, from whom, and what it does not.
 - [Protocol](docs/protocol.md): the contract between the app and a relay.
-- Self-hosting guide, threat model and configuration: coming with the first release.
+- [Releasing](docs/releasing.md): for maintainers, how releases are made and signed.
 
 ## License
 

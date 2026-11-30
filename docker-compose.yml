@@ -1,0 +1,61 @@
+# A self-hosted relay with a static token and a Let's Encrypt certificate.
+# Guide: docs/self-hosting.md. Every setting: docs/configuration.md.
+#
+# Before `docker compose up -d`:
+#   1. Point a DNS name at this server and replace relay.example.com below.
+#   2. Open TCP port 443 to the internet. The certificate check needs it.
+#   3. Make a file named .env next to this file, readable by you only, and put a token in it:
+#        touch .env && chmod 600 .env
+#        echo "RELAY_STATIC_TOKENS=$(openssl rand -hex 32)" >> .env
+#   4. Add this server's public addresses to .env, IPv4 and IPv6, separated by commas. These
+#      are the addresses your DNS name points at:
+#        echo "RELAY_SELF_ADDRS=203.0.113.7,2001:db8::7" >> .env
+#      Inside a container the relay cannot see them, and without them a tunnel could reach
+#      the relay itself and other services on this server. Compose refuses to start until
+#      both values are set.
+
+services:
+  relay:
+    # `latest` is the newest release and moves with every release. For a server you care
+    # about, pin the image by digest, so you run exactly what you checked:
+    #   image: ghcr.io/otus-foss/relay-server@sha256:<digest>
+    # Find the digest and verify its signature with cosign first:
+    # docs/self-hosting.md, "Verify what you run".
+    image: ghcr.io/otus-foss/relay-server:latest
+    restart: unless-stopped
+    ports:
+      - "443:443"
+    environment:
+      RELAY_PUBLIC_NAME: relay.example.com
+      RELAY_ACME: "true"
+      # Optional. Let's Encrypt sends expiry warnings to this address.
+      # RELAY_ACME_EMAIL: you@example.com
+
+      # One shared secret, or a comma separated list. Users enter it in the app.
+      RELAY_AUTH: static
+      RELAY_STATIC_TOKENS: ${RELAY_STATIC_TOKENS:?Set RELAY_STATIC_TOKENS in .env, at least 32 characters}
+
+      # The public addresses of this server, so tunnels cannot loop back to it. Inside a
+      # container the relay cannot see them on its own. Step 4 above.
+      RELAY_SELF_ADDRS: ${RELAY_SELF_ADDRS:?Set RELAY_SELF_ADDRS in .env to the public addresses of this server}
+
+      # Anonymous Privacy Pass tokens instead of a shared secret, as the Otus relay runs.
+      # Remove RELAY_AUTH and RELAY_STATIC_TOKENS above, then:
+      # RELAY_AUTH: privacypass
+      # RELAY_KEY_MIRROR: https://raw.githubusercontent.com/example/relay-keys/main/relay.example.com.json
+    volumes:
+      # Certificates, issuer keys and spent tokens.
+      - relay-data:/var/lib/otus-relay
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Each tunnel holds two sockets. Raise this together with RELAY_MAX_TUNNELS.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+
+volumes:
+  relay-data:

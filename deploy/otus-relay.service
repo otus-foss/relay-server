@@ -1,0 +1,100 @@
+# systemd unit for the Otus relay. Guide: docs/self-hosting.md.
+# Run these as root, from the directory of the unpacked release archive:
+#
+#   install -m 0755 otus-relay /usr/local/bin/otus-relay
+#   install -D -m 0644 deploy/otus-relay.sysusers /etc/sysusers.d/otus-relay.conf
+#   systemd-sysusers /etc/sysusers.d/otus-relay.conf
+#   install -D -m 0600 deploy/env.example /etc/otus-relay/env    # then edit it
+#   install -m 0644 deploy/otus-relay.service /etc/systemd/system/otus-relay.service
+#   systemctl daemon-reload && systemctl enable --now otus-relay
+
+[Unit]
+Description=Otus relay (blind HTTPS CONNECT relay for Otus Mail)
+Documentation=https://github.com/otus-foss/relay-server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/otus-relay
+# RELAY_ settings, one NAME=value per line. systemd reads the file as root, so keep it at
+# mode 0600: it may hold static tokens.
+EnvironmentFile=/etc/otus-relay/env
+Restart=on-failure
+RestartSec=5s
+# Longer than RELAY_SHUTDOWN_TIMEOUT (30s by default).
+TimeoutStopSec=45s
+# Each tunnel holds two sockets: 4096 tunnels (RELAY_MAX_TUNNELS) need 8192, plus dials in
+# progress. Raise this together with RELAY_MAX_TUNNELS.
+LimitNOFILE=65536
+# No core dumps: one would hold issuer keys, static tokens and the addresses of open tunnels.
+LimitCORE=0
+
+# A system user with no home, no shell and no password, made by deploy/otus-relay.sysusers.
+# Certificates, issuer keys and spent tokens live in /var/lib/otus-relay, which systemd creates
+# for that user. The user is a fixed one, not DynamicUser=, so that an administrator can read
+# the key list as the same user:
+#   sudo -u otus-relay otus-relay keys mirror
+# With DynamicUser= the state directory belongs to a user that exists only while the service
+# runs, and the command would have to run as root.
+User=otus-relay
+Group=otus-relay
+StateDirectory=otus-relay
+StateDirectoryMode=0700
+UMask=0077
+
+# Certificate files, if you do not use RELAY_ACME. The service user cannot read /etc/letsencrypt
+# or /etc/otus-relay, so let systemd pass the files in, and point the relay at the copies:
+#   RELAY_TLS_CERT_FILE=/run/credentials/otus-relay.service/tls.crt
+#   RELAY_TLS_KEY_FILE=/run/credentials/otus-relay.service/tls.key
+# The same works for RELAY_STATIC_TOKENS_FILE.
+#LoadCredential=tls.crt:/etc/otus-relay/tls.crt
+#LoadCredential=tls.key:/etc/otus-relay/tls.key
+
+# The only privilege: bind port 443.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+# File system: read-only except the state directory.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# ProcSubset=pid is left out on purpose: it hides /proc/sys, where Go reads
+# net.core.somaxconn for the listen backlog, and the relay would fall back to a small one.
+ProtectProc=invisible
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Network: IP sockets, and netlink to read the host's own addresses.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+# Optional second line behind the relay's own destination rules: the kernel refuses these
+# ranges for the service's sockets, in both directions. Off by default, because the DNS
+# resolver often lives in one of them: 127.0.0.53 with systemd-resolved, a private address in a
+# cloud network, 169.254.169.253 on AWS. An address in IPAddressAllow= wins over
+# IPAddressDeny=, so name your resolver (and 127.0.0.1 for RELAY_METRICS_ADDR) there. Clients
+# on your own private network could not reach the relay either.
+#IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 fe80::/10
+#IPAddressAllow=127.0.0.53
+
+# Kernel surface.
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+KeyringMode=private
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,6 @@
+# The system user of deploy/otus-relay.service. Install as /etc/sysusers.d/otus-relay.conf and
+# run `systemd-sysusers /etc/sysusers.d/otus-relay.conf` once. It makes a user and a group
+# named otus-relay with no home directory, no login shell and a locked password.
+#
+#Type Name       ID GECOS        Home directory Shell
+u     otus-relay -  "Otus relay" -              -
