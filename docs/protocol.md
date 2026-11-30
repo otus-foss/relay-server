@@ -121,13 +121,17 @@ Proxy-Authenticate: PrivateToken challenge="<base64url TokenChallenge>", token-k
 
 with one header per current key, per [RFC 9577](https://www.rfc-editor.org/rfc/rfc9577).
 
+Base64url values in these headers follow RFC 9577 and carry padding when their length needs it.
+Tokens (354 bytes) and keys (294 bytes) never need it; the TokenChallenge usually does (for
+`relay.otusfoss.com` it ends in `==`). Clients decode with or without padding.
+
 **Token.** `token_type (2) || nonce (32) || challenge_digest (32) || token_key_id (32) ||
-authenticator (256)`, base64url without padding in the header. The relay checks the type, that
+authenticator (256)`, base64url in the header (354 bytes, so never padded). The relay checks the type, that
 `challenge_digest` is SHA-256 of the fixed challenge, that `token_key_id` names a current key, the
 RSA-PSS signature, and that the nonce was never spent under that key. One token opens one tunnel.
 
 **Double spending.** The relay records spent nonces per key until that key retires. Single-node
-relays keep them in a local append-only store that survives restarts. A token is spent when the
+relays keep them in a local store that survives restarts. A token is spent when the
 relay accepts it, right before the dial, and is never refunded: a later `403`, `502` or `504` from
 the dial still spends it. Port and concurrency checks run before the token is looked at.
 
@@ -167,9 +171,19 @@ CPU time instead of an identity. `GET /v1/pow-challenge` returns
 
 The client finds an 8-byte `solution` such that `SHA-256(challenge || solution)` starts with `bits`
 zero bits, and sends `Otus-PoW: <challenge>.<base64url solution>` with the issuance request. The
+hash covers the decoded bytes (72 challenge bytes, then 8 solution bytes), not the base64 text.
+Bits count from the most significant bit of the first hash byte. Both values are base64url without
+padding (96 and 11 characters); the client sends the challenge exactly as it received it. The
 relay checks the HMAC, the expiry (5 minutes), the work, and that the challenge was not used before.
 One solved challenge covers one batch. `RELAY_POW_BITS`, default `22` (a second or two on a phone);
-`0` turns proof of work off. Missing or bad work: `403`.
+`0` turns proof of work off; then the header is not required and the challenge endpoint answers
+`"bits": 0`. Missing or bad work: `403`.
+
+**Issuance errors.** `400` for a malformed batch (bad count or length), `403` for missing or bad
+proof of work, `405` for a wrong method, `413` for a body over the batch limit, `415` for a wrong
+`Content-Type`, `422` for a wrong token type, an unknown `truncated_token_key_id`, a wrong
+`blinded_msg` size or a batch naming several keys (as in RFC 9578), `429` over the issuance limit,
+and `503` when the relay cannot issue right now. `429` and `503` carry `Retry-After`.
 
 **Issuance limits.** Counted in tokens per client IP (IPv4 address or IPv6 /56) per rolling 24
 hours. `RELAY_ISSUANCE_PER_DAY`, default `5000`; `0` disables the limit (for private relays).
