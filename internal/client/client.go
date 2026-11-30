@@ -2,8 +2,12 @@
 // Privacy Pass tokens from a relay and opens tunnels through it. The end-to-end tests and
 // cmd/relay-client use it; the Otus Mail app has its own implementation.
 //
-// It follows the client rules of the protocol: TLS session resumption is off, and every issuance
-// request and every tunnel uses its own TLS connection.
+// It follows the transport rules of the protocol: TLS session resumption is off, and every
+// issuance request and every tunnel uses its own TLS connection. It refuses a directory with more
+// than three keys or with issuance URIs that are not paths on the relay. It skips the rest of the
+// app's client rules: it does not remember the keys it has seen, does not check the key mirror
+// (RELAY_KEY_MIRROR), keeps no token pool and does not randomize when it fetches tokens. Do not
+// use it where key consistency matters.
 package client
 
 import (
@@ -156,6 +160,11 @@ func (c *Client) Directory(ctx context.Context) (*privacypass.Directory, *privac
 	if len(d.TokenKeys) > privacypass.MaxPublished {
 		return nil, nil, errors.New("client: directory lists more than 3 keys")
 	}
+	// Issuance must go to the relay itself: an absolute or scheme-relative URI could send it
+	// elsewhere. An empty otus-batch-request-uri means the relay has no batch endpoint.
+	if !relayPath(d.IssuerRequestURI) || (d.BatchRequestURI != "" && !relayPath(d.BatchRequestURI)) {
+		return nil, nil, errors.New("client: directory request URIs must be paths on the relay")
+	}
 	now := c.cfg.Now().Unix()
 	for _, k := range d.TokenKeys {
 		if k.TokenType != int(privacypass.TokenType) || k.NotBefore > now {
@@ -168,6 +177,11 @@ func (c *Client) Directory(ctx context.Context) (*privacypass.Directory, *privac
 		return &d, ik, nil
 	}
 	return nil, nil, errors.New("client: directory has no usable key")
+}
+
+// relayPath reports whether p is an absolute path on the relay: it starts with one "/".
+func relayPath(p string) bool {
+	return strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//")
 }
 
 // powHeader fetches a proof-of-work challenge and solves it. It returns nil when proof of work is

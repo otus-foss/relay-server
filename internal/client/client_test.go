@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -223,5 +224,49 @@ func TestClientErrors(t *testing.T) {
 	}
 	if BearerAuthorization("s") != "Bearer s" {
 		t.Fatal("bearer")
+	}
+}
+
+// Issuance URIs from the directory must be paths on the relay.
+func TestDirectoryRequestURIs(t *testing.T) {
+	relay := newFakeRelay(t, nil)
+	var served privacypass.Directory
+	if err := json.Unmarshal(relay.iss.DirectoryJSON(), &served); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		issuer, batch string
+		ok            bool
+	}{
+		{"/token-request", "/v1/token-batch", true},
+		{"/token-request", "", true},
+		{"https://evil.example/token-request", "/v1/token-batch", false},
+		{"//evil.example/token-request", "/v1/token-batch", false},
+		{"token-request", "/v1/token-batch", false},
+		{"", "/v1/token-batch", false},
+		{"/token-request", "//evil.example/batch", false},
+		{"/token-request", "@evil.example/batch", false},
+	}
+	for _, tc := range cases {
+		d := served
+		d.IssuerRequestURI, d.BatchRequestURI = tc.issuer, tc.batch
+		body, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write(body)
+		}))
+		pool := x509.NewCertPool()
+		pool.AddCert(srv.Certificate())
+		c, err := New(Config{RelayAddr: srv.Listener.Addr().String(), RelayName: relayName, RootCAs: pool})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = c.Directory(context.Background())
+		srv.Close()
+		if (err == nil) != tc.ok {
+			t.Errorf("issuer %q batch %q: %v", tc.issuer, tc.batch, err)
+		}
 	}
 }
