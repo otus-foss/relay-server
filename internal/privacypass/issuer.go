@@ -1,0 +1,548 @@
+package privacypass
+
+import (
+	"context"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/otus-foss/relay-server/internal/clientkey"
+	"github.com/otus-foss/relay-server/internal/metrics"
+)
+
+// Paths of the issuer endpoints.
+const (
+	DirectoryPath    = "/.well-known/private-token-issuer-directory"
+	TokenRequestPath = "/token-request"
+	BatchPath        = "/v1/token-batch"
+	PoWPath          = "/v1/pow-challenge"
+)
+
+// Defaults for the remaining Config fields.
+const (
+	DefaultBatchMax    = 100
+	DefaultPoWUsedSize = 1 << 20
+	// maxIssuancePerDay keeps hourly counts within uint32.
+	maxIssuancePerDay = 1 << 30
+	// maintainEvery is how often Run checks the key schedule.
+	maintainEvery = time.Minute
+)
+
+// Config configures an Issuer. Zero values of PoWBits and IssuancePerDay mean off and unlimited,
+// as the matching environment variables do; the other zero values take the defaults above.
+type Config struct {
+	// PublicName is the relay's public host name (RELAY_PUBLIC_NAME). It is the issuer_name and
+	// the origin_info of the fixed TokenChallenge.
+	PublicName string
+	// KeyDir holds the issuer keys and spent-nonce stores (RELAY_KEY_DIR). Only one relay may
+	// use a directory.
+	KeyDir string
+	// Rotation is the rotation period P (RELAY_KEY_ROTATION). It must be longer than
+	// PublishAhead. Zero means DefaultRotation.
+	Rotation time.Duration
+	// PoWBits is the proof-of-work difficulty (RELAY_POW_BITS). Zero turns proof of work off.
+	PoWBits int
+	// IssuancePerDay is the token limit per client per rolling 24 hours
+	// (RELAY_ISSUANCE_PER_DAY). Zero means unlimited.
+	IssuancePerDay int
+	// BatchMax is otus-batch-max, at most MaxBatchLimit. Zero means DefaultBatchMax.
+	BatchMax int
+	// SpentCap is the most spent nonces one key may record. Zero means DefaultSpentCap.
+	SpentCap int64
+	// LimitTableSize is the most client keys the issuance limiter tracks. Zero means
+	// DefaultLimitTableSize.
+	LimitTableSize int
+	// PoWUsedSize is the most used proof-of-work challenges remembered at once. Zero means
+	// DefaultPoWUsedSize.
+	PoWUsedSize int
+	// Now returns the current time. Nil means time.Now.
+	Now func() time.Time
+	// Logger receives errors and key events, never token data or client addresses. Nil
+	// discards them.
+	Logger *slog.Logger
+	// Metrics receives the counters. Nil means metrics.Default.
+	Metrics *metrics.Registry
+
+	// GenerateKey makes new issuer keys. Nil means RSA-2048 with e=65537 from crypto/rand.
+	// Tests may supply fixed keys (see package pptest).
+	GenerateKey func() (*rsa.PrivateKey, error)
+}
+
+func (c *Config) setDefaults() error {
+	if !validName(c.PublicName) {
+		return errors.New("privacypass: public name must be a host name")
+	}
+	if c.KeyDir == "" {
+		return errors.New("privacypass: key dir is required")
+	}
+	if c.Rotation == 0 {
+		c.Rotation = DefaultRotation
+	}
+	if c.Rotation <= PublishAhead || c.Rotation%time.Second != 0 {
+		return fmt.Errorf("privacypass: rotation must be whole seconds and longer than %v", PublishAhead)
+	}
+	if c.PoWBits < 0 || c.PoWBits > MaxPoWBits {
+		return fmt.Errorf("privacypass: proof-of-work bits must be between 0 and %d", MaxPoWBits)
+	}
+	if c.IssuancePerDay < 0 || c.IssuancePerDay > maxIssuancePerDay {
+		return fmt.Errorf("privacypass: issuance limit must be between 0 and %d", maxIssuancePerDay)
+	}
+	if c.BatchMax == 0 {
+		c.BatchMax = DefaultBatchMax
+	}
+	if c.BatchMax < 1 || c.BatchMax > MaxBatchLimit {
+		return fmt.Errorf("privacypass: batch max must be between 1 and %d", MaxBatchLimit)
+	}
+	if c.SpentCap == 0 {
+		c.SpentCap = DefaultSpentCap
+	}
+	if c.LimitTableSize == 0 {
+		c.LimitTableSize = DefaultLimitTableSize
+	}
+	if c.PoWUsedSize == 0 {
+		c.PoWUsedSize = DefaultPoWUsedSize
+	}
+	if c.SpentCap < 0 || c.LimitTableSize < 0 || c.PoWUsedSize < 0 {
+		return errors.New("privacypass: table sizes must not be negative")
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	if c.Logger == nil {
+		c.Logger = slog.New(slog.DiscardHandler)
+	}
+	if c.Metrics == nil {
+		c.Metrics = metrics.Default
+	}
+	if c.GenerateKey == nil {
+		c.GenerateKey = generateRSAKey
+	}
+	return nil
+}
+
+// Issuer is the relay's Privacy Pass issuer and origin. It serves the issuance endpoints
+// (Handler), checks tokens on CONNECT (Authenticate, Challenges), and rotates its keys (Run).
+type Issuer struct {
+	cfg             Config
+	sched           schedule
+	challenge       []byte
+	challengeDigest [32]byte
+	keyer           *clientkey.Keyer
+	pow             *pow
+	limit           *limiter
+	m               issuerMetrics
+
+	mu   sync.Mutex // serializes Maintain and Close
+	keys []*key     // every key on disk with an open store, oldest first
+	st   atomic.Pointer[state]
+}
+
+// state is an immutable snapshot of the keys, swapped on every Maintain. Requests pick their key
+// from live at their own time, so a key starts issuing, stops verifying and retires exactly on
+// schedule even between two Maintain runs.
+type state struct {
+	live       []*key // keys that have not retired and have an open store, oldest first
+	directory  []byte
+	challenges []string
+}
+
+// issuingKey returns the key that issues at now, or nil.
+func (i *Issuer) issuingKey(st *state, now time.Time) *key {
+	return i.sched.issuing(st.live, now)
+}
+
+// verifyingKey returns the key with token_key_id id if tokens under it are accepted at now: from
+// when it is published until it retires.
+func (i *Issuer) verifyingKey(st *state, id [32]byte, now time.Time) *key {
+	for _, k := range st.live {
+		if k.id == id && !now.Before(i.sched.publishedAt(k)) && now.Before(i.sched.retiresAt(k)) {
+			return k
+		}
+	}
+	return nil
+}
+
+type issuerMetrics struct {
+	issued, redeemed *metrics.Counter
+	reg              *metrics.Registry
+}
+
+// Refusal reasons for the refused counter. Fixed strings only.
+const (
+	reasonMalformed    = "redeem_malformed"
+	reasonUnknownKey   = "redeem_unknown_key"
+	reasonBadSignature = "redeem_bad_signature"
+	reasonSpent        = "redeem_spent"
+	reasonUnavailable  = "redeem_unavailable"
+	reasonBadRequest   = "issue_bad_request"
+	reasonPoW          = "issue_pow"
+	reasonLimit        = "issue_limit"
+	reasonBusy         = "issue_unavailable"
+)
+
+func (m issuerMetrics) refuse(reason string) {
+	m.reg.CounterWith("relay_privacypass_refused_total",
+		"Privacy Pass issuance and redemption requests refused, by reason.", "reason", reason).Inc()
+}
+
+// New loads or creates the keys in cfg.KeyDir, brings the schedule up to date and opens the
+// spent-nonce stores. Call Run to keep the schedule going and Close when done.
+func New(cfg Config) (*Issuer, error) {
+	if err := cfg.setDefaults(); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(cfg.KeyDir, 0o700); err != nil {
+		return nil, fmt.Errorf("privacypass: key dir: %w", err)
+	}
+	ch := TokenChallenge(cfg.PublicName)
+	i := &Issuer{
+		cfg:             cfg,
+		sched:           schedule{period: cfg.Rotation},
+		challenge:       ch,
+		challengeDigest: sha256.Sum256(ch),
+		keyer:           clientkey.New(),
+		pow:             newPoW(cfg.PoWBits, cfg.PoWUsedSize),
+		m: issuerMetrics{
+			issued:   cfg.Metrics.Counter("relay_privacypass_tokens_issued_total", "Privacy Pass tokens issued."),
+			redeemed: cfg.Metrics.Counter("relay_privacypass_tokens_redeemed_total", "Privacy Pass tokens redeemed."),
+			reg:      cfg.Metrics,
+		},
+	}
+	if cfg.IssuancePerDay > 0 {
+		i.limit = newLimiter(cfg.IssuancePerDay, cfg.LimitTableSize)
+	}
+	removeTempFiles(cfg.KeyDir)
+	keys, err := loadKeys(cfg.KeyDir)
+	if err != nil {
+		return nil, fmt.Errorf("privacypass: load keys: %w", err)
+	}
+	i.keys = keys
+	removeOrphanStores(cfg.KeyDir, keys)
+	if err := i.Maintain(); err != nil {
+		_ = i.Close()
+		return nil, err
+	}
+	return i, nil
+}
+
+// Run checks the key schedule every minute until ctx ends. Errors are logged; a failed check is
+// retried on the next tick.
+func (i *Issuer) Run(ctx context.Context) error {
+	t := time.NewTicker(maintainEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			if err := i.Maintain(); err != nil {
+				i.cfg.Logger.Error("privacypass: key maintenance failed", "err", err)
+			}
+		}
+	}
+}
+
+// Maintain brings the keys up to date with the schedule at the current time: it retires keys past
+// their verify window (deleting them and their stores), makes an issuing key if there is none,
+// makes the next key as soon as the current one issues, and republishes the directory. Run calls
+// it every minute.
+func (i *Issuer) Maintain() error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	now := i.now()
+	i.pow.prune(now)
+	if i.limit != nil {
+		i.limit.prune(now)
+	}
+
+	// Take retiring keys out of the snapshot before closing their stores.
+	i.publish(now)
+
+	// Retire.
+	var kept []*key
+	for _, k := range i.keys {
+		if now.Before(i.sched.retiresAt(k)) {
+			kept = append(kept, k)
+			continue
+		}
+		if err := i.retire(k); err != nil {
+			// Keep it out of the snapshot anyway; deletion is retried on the next run.
+			i.cfg.Logger.Error("privacypass: retiring key failed", "err", err)
+			kept = append(kept, k)
+		}
+	}
+	i.keys = kept
+	live := i.sched.live(i.keys, now)
+
+	// An issuing key: normally made a period ahead; after a long outage, now.
+	cur := i.sched.issuing(live, now)
+	if cur == nil {
+		k, err := i.addKey(now)
+		if err != nil {
+			i.publish(now)
+			return err
+		}
+		cur = k
+		i.cfg.Logger.Warn("privacypass: made an issuing key without publishing it ahead; update the key mirror")
+		live = i.sched.live(i.keys, now)
+	}
+
+	// The next key, made as soon as the current one issues so the operator can put it in the
+	// mirror well before the directory names it.
+	hasNext := false
+	for _, k := range live {
+		if k.notBefore.After(cur.notBefore) {
+			hasNext = true
+		}
+	}
+	if !hasNext && len(live) < MaxPublished {
+		if _, err := i.addKey(cur.notBefore.Add(i.cfg.Rotation)); err != nil {
+			i.publish(now)
+			return err
+		}
+	}
+
+	if err := i.openStores(now); err != nil {
+		i.publish(now)
+		return err
+	}
+	i.publish(now)
+	return nil
+}
+
+func (i *Issuer) now() time.Time { return i.cfg.Now().Truncate(time.Second) }
+
+// addKey makes, saves and loads a key that starts issuing at notBefore. Its truncated key id
+// differs from those of the other keys (RFC 9578 section 6.5).
+func (i *Issuer) addKey(notBefore time.Time) (*key, error) {
+	notBefore = notBefore.Truncate(time.Second)
+	var k *key
+	for attempt := 0; ; attempt++ {
+		if attempt == 16 {
+			return nil, errors.New("privacypass: cannot make a key with a unique truncated id")
+		}
+		priv, err := i.cfg.GenerateKey()
+		if err != nil {
+			return nil, fmt.Errorf("privacypass: generate key: %w", err)
+		}
+		k, err = newKey(priv, notBefore, filepath.Join(i.cfg.KeyDir, keyFileName(notBefore)))
+		if err != nil {
+			return nil, fmt.Errorf("privacypass: generate key: %w", err)
+		}
+		if !i.truncatedIDTaken(k.truncatedID()) {
+			break
+		}
+	}
+	if _, err := os.Lstat(k.path); err == nil {
+		return nil, fmt.Errorf("privacypass: key file %s exists", filepath.Base(k.path))
+	}
+	pemBytes, err := encodeKeyPEM(k.priv)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(k.path, pemBytes); err != nil {
+		return nil, fmt.Errorf("privacypass: save key: %w", err)
+	}
+	i.keys = append(i.keys, k)
+	sortKeys(i.keys)
+	i.cfg.Logger.Info("privacypass: made a key", "not_before", notBefore.Unix(),
+		"key_id", base64.RawURLEncoding.EncodeToString(k.id[:]))
+	return k, nil
+}
+
+func (i *Issuer) truncatedIDTaken(b byte) bool {
+	for _, k := range i.keys {
+		if k.truncatedID() == b {
+			return true
+		}
+	}
+	return false
+}
+
+// openStores opens the spent-nonce store of every live key that has none yet.
+func (i *Issuer) openStores(now time.Time) error {
+	for _, k := range i.sched.live(i.keys, now) {
+		if k.store != nil {
+			continue
+		}
+		s, err := openSpentStore(k.spentPath(i.cfg.KeyDir), k.id, i.cfg.SpentCap)
+		if err != nil {
+			return fmt.Errorf("privacypass: %w", err)
+		}
+		k.store = s
+	}
+	return nil
+}
+
+// retire closes and deletes a key's store, then deletes the key.
+func (i *Issuer) retire(k *key) error {
+	// k.store stays set: a request holding an older snapshot may still use it, and gets an error
+	// from the closed store.
+	if k.store != nil {
+		if err := k.store.close(); err != nil {
+			return err
+		}
+	}
+	if err := removeFile(k.spentPath(i.cfg.KeyDir)); err != nil {
+		return err
+	}
+	if err := removeFile(k.path); err != nil {
+		return err
+	}
+	i.cfg.Logger.Info("privacypass: retired a key", "not_before", k.notBefore.Unix())
+	return nil
+}
+
+// publish builds and swaps in a new snapshot.
+func (i *Issuer) publish(now time.Time) {
+	live := i.sched.live(i.keys, now)
+	pub := i.sched.published(live, now)
+	st := &state{}
+	for _, k := range live {
+		if k.store != nil {
+			st.live = append(st.live, k)
+		}
+	}
+	for _, k := range pub {
+		st.challenges = append(st.challenges, challengeValue(i.challenge, k.spki))
+	}
+	st.directory = i.directoryJSON(pub)
+	i.st.Store(st)
+}
+
+// Directory is the issuer directory (RFC 9578 section 4) with the Otus batch fields.
+type Directory struct {
+	IssuerRequestURI string         `json:"issuer-request-uri"`
+	TokenKeys        []DirectoryKey `json:"token-keys"`
+	BatchRequestURI  string         `json:"otus-batch-request-uri"`
+	BatchMax         int            `json:"otus-batch-max"`
+}
+
+// DirectoryKey is one entry of token-keys.
+type DirectoryKey struct {
+	TokenType int    `json:"token-type"`
+	TokenKey  string `json:"token-key"`
+	NotBefore int64  `json:"not-before"`
+}
+
+func (i *Issuer) directoryJSON(keys []*key) []byte {
+	return directoryJSON(keys, i.cfg.BatchMax)
+}
+
+func directoryJSON(keys []*key, batchMax int) []byte {
+	d := Directory{
+		IssuerRequestURI: TokenRequestPath,
+		TokenKeys:        []DirectoryKey{},
+		BatchRequestURI:  BatchPath,
+		BatchMax:         batchMax,
+	}
+	for _, k := range keys {
+		d.TokenKeys = append(d.TokenKeys, DirectoryKey{
+			TokenType: int(TokenType),
+			TokenKey:  base64.URLEncoding.EncodeToString(k.spki),
+			NotBefore: k.notBefore.Unix(),
+		})
+	}
+	b, err := json.MarshalIndent(d, "", "  ")
+	if err != nil {
+		panic(err) // a fixed struct of strings and numbers
+	}
+	return append(b, '\n')
+}
+
+// DirectoryJSON returns the issuer directory as served now.
+func (i *Issuer) DirectoryJSON() []byte { return i.st.Load().directory }
+
+// MirrorDocument returns the key mirror document: the issuer directory format, listing every key
+// that has not retired, including the next key before the directory publishes it. The operator
+// puts it at the mirror URL (RELAY_KEY_MIRROR) whenever it changes, which is once per rotation
+// period, as soon as the next key exists.
+func (i *Issuer) MirrorDocument() []byte {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return mirrorJSON(i.sched, i.keys, i.now(), i.cfg.BatchMax)
+}
+
+func mirrorJSON(s schedule, keys []*key, now time.Time, batchMax int) []byte {
+	live := s.live(keys, now)
+	out := make([]*key, 0, len(live))
+	for j := len(live) - 1; j >= 0; j-- {
+		out = append(out, live[j])
+	}
+	return directoryJSON(out, batchMax)
+}
+
+// ExportMirror reads the keys in cfg.KeyDir without changing anything and returns the key mirror
+// document (see MirrorDocument). It is safe to run while the relay runs. It does not make keys:
+// start the relay once first.
+func ExportMirror(cfg Config) ([]byte, error) {
+	if err := cfg.setDefaults(); err != nil {
+		return nil, err
+	}
+	keys, err := loadKeys(cfg.KeyDir)
+	if err != nil {
+		return nil, fmt.Errorf("privacypass: load keys: %w", err)
+	}
+	s := schedule{period: cfg.Rotation}
+	now := cfg.Now().Truncate(time.Second)
+	if len(s.live(keys, now)) == 0 {
+		return nil, errors.New("privacypass: no live keys in the key dir; start the relay first")
+	}
+	return mirrorJSON(s, keys, now, cfg.BatchMax), nil
+}
+
+// Close closes the spent-nonce stores. The Issuer must not be used afterwards.
+func (i *Issuer) Close() error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var errs []error
+	for _, k := range i.keys {
+		if k.store != nil {
+			errs = append(errs, k.store.close())
+		}
+	}
+	i.st.Store(&state{directory: directoryJSON(nil, i.cfg.BatchMax)})
+	return errors.Join(errs...)
+}
+
+// removeOrphanStores deletes spent-nonce stores whose key is gone, left by a crash during
+// retirement.
+func removeOrphanStores(dir string, keys []*key) {
+	want := map[string]bool{}
+	for _, k := range keys {
+		want[filepath.Base(k.spentPath(dir))] = true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		n := e.Name()
+		if strings.HasPrefix(n, spentPrefix) && strings.HasSuffix(n, spentSuffix) && !want[n] {
+			_ = removeFile(filepath.Join(dir, n))
+		}
+	}
+}
+
+// removeTempFiles deletes temporary files a crash left behind.
+func removeTempFiles(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), tmpPrefix) && e.Type().IsRegular() {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}

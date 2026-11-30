@@ -1,0 +1,405 @@
+package privacypass
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/otus-foss/relay-server/internal/privacypass/pptest"
+)
+
+const testRemote = "198.51.100.7:40000"
+
+type httpResult struct {
+	code int
+	hdr  http.Header
+	body []byte
+}
+
+func (e *testEnv) do(method, path, ctype string, body []byte, hdr map[string]string) httpResult {
+	e.t.Helper()
+	r := httptest.NewRequest(method, path, bytes.NewReader(body))
+	r.RemoteAddr = testRemote
+	if ctype != "" {
+		r.Header.Set("Content-Type", ctype)
+	}
+	for k, v := range hdr {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	e.iss.Handler().ServeHTTP(w, r)
+	return httpResult{w.Code, w.Header(), w.Body.Bytes()}
+}
+
+// powHeader fetches and solves a challenge over HTTP.
+func (e *testEnv) powHeader() map[string]string {
+	e.t.Helper()
+	res := e.do("GET", PoWPath, "", nil, nil)
+	if res.code != 200 || res.hdr.Get("Content-Type") != "application/json" || res.hdr.Get("Cache-Control") != "no-store" {
+		e.t.Fatalf("pow challenge: %d %v", res.code, res.hdr)
+	}
+	var pc PoWChallenge
+	if err := json.Unmarshal(res.body, &pc); err != nil {
+		e.t.Fatal(err)
+	}
+	if pc.Bits != e.cfg.PoWBits {
+		e.t.Fatalf("bits %d", pc.Bits)
+	}
+	return map[string]string{PoWHeader: solveHeader(e.t, pc.Challenge, pc.Bits)}
+}
+
+func (e *testEnv) requests(n int) ([]*TokenRequest, []*Pending) {
+	e.t.Helper()
+	ik := e.issuerKey()
+	var reqs []*TokenRequest
+	var ps []*Pending
+	for range n {
+		r, p, err := NewTokenRequest(ik, TokenChallenge(e.cfg.PublicName), rand.Reader)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		reqs = append(reqs, r)
+		ps = append(ps, p)
+	}
+	return reqs, ps
+}
+
+func TestDirectoryEndpoint(t *testing.T) {
+	e := newTestEnv(t, nil)
+	res := e.do("GET", DirectoryPath, "", nil, nil)
+	if res.code != 200 || res.hdr.Get("Content-Type") != MediaIssuerDirectory || res.hdr.Get("Cache-Control") != "max-age=3600" {
+		t.Fatalf("%d %v", res.code, res.hdr)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(res.body, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["issuer-request-uri"] != "/token-request" || raw["otus-batch-request-uri"] != "/v1/token-batch" ||
+		raw["otus-batch-max"] != float64(100) || len(raw) != 4 {
+		t.Fatalf("directory %s", res.body)
+	}
+	keys := raw["token-keys"].([]any)
+	k := keys[0].(map[string]any)
+	if len(keys) != 1 || k["token-type"] != float64(2) || k["not-before"] != float64(testEpoch.Unix()) || len(k) != 3 {
+		t.Fatalf("token-keys %v", keys)
+	}
+	ik, err := ParseIssuerKey(k["token-key"].(string), 0)
+	if err != nil || ik.ID != e.iss.issuingKey(e.iss.st.Load(), e.clock.Now()).id {
+		t.Fatal("token-key")
+	}
+	if got := e.do("POST", DirectoryPath, "", nil, nil); got.code != 405 {
+		t.Fatalf("POST directory: %d", got.code)
+	}
+	if got := e.do("GET", "/nope", "", nil, nil); got.code != 404 {
+		t.Fatalf("unknown path: %d", got.code)
+	}
+}
+
+func TestTokenRequestEndpoint(t *testing.T) {
+	e := newTestEnv(t, nil)
+	reqs, ps := e.requests(1)
+	res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), e.powHeader())
+	if res.code != 200 || res.hdr.Get("Content-Type") != MediaTokenResponse || len(res.body) != TokenResponseSize {
+		t.Fatalf("%d %v %d", res.code, res.hdr, len(res.body))
+	}
+	tok, err := ps[0].Finalize(res.body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.iss.Authenticate(context.Background(), tok.AuthorizationValue()); err != nil {
+		t.Fatal(err)
+	}
+	if e.counter("relay_privacypass_tokens_issued_total") != 1 {
+		t.Fatal("issued counter")
+	}
+}
+
+func TestBatchEndpoint(t *testing.T) {
+	e := newTestEnv(t, nil)
+	reqs, ps := e.requests(3)
+	res := e.do("POST", BatchPath, MediaBatchRequest, MarshalBatchRequest(reqs), e.powHeader())
+	if res.code != 200 || res.hdr.Get("Content-Type") != MediaBatchResponse || len(res.body) != 3*TokenResponseSize {
+		t.Fatalf("%d %v %d", res.code, res.hdr, len(res.body))
+	}
+	for i, p := range ps {
+		tok, err := p.Finalize(res.body[i*Nk : (i+1)*Nk])
+		if err != nil {
+			t.Fatalf("token %d: %v", i, err)
+		}
+		if err := e.iss.Authenticate(context.Background(), tok.AuthorizationValue()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.counter("relay_privacypass_tokens_issued_total") != 3 {
+		t.Fatal("issued counter")
+	}
+}
+
+func TestIssuanceErrors(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.BatchMax = 4 })
+	reqs, _ := e.requests(2)
+	one := reqs[0].Marshal()
+	batch := MarshalBatchRequest(reqs)
+	k := e.iss.issuingKey(e.iss.st.Load(), e.clock.Now())
+
+	wrongType := append([]byte{0, 1}, one[2:]...)
+	wrongKey := append([]byte(nil), one...)
+	wrongKey[2] ^= 0xff
+	tooBigMsg := append([]byte(nil), one...)
+	k.priv.N.FillBytes(tooBigMsg[3:]) // blinded_msg == n
+	mixed := MarshalBatchRequest([]*TokenRequest{reqs[0], reqs[1]})
+	mixed[2+TokenRequestSize+2] ^= 0xff
+	five := MarshalBatchRequest([]*TokenRequest{reqs[0], reqs[0], reqs[0], reqs[0], reqs[0]})
+
+	for _, c := range []struct {
+		name, method, path, ctype string
+		body                      []byte
+		want                      int
+	}{
+		{"GET token-request", "GET", TokenRequestPath, MediaTokenRequest, nil, 405},
+		{"GET batch", "GET", BatchPath, MediaBatchRequest, nil, 405},
+		{"POST pow", "POST", PoWPath, "", nil, 405},
+		{"no content type", "POST", TokenRequestPath, "", one, 415},
+		{"wrong content type", "POST", TokenRequestPath, "application/octet-stream", one, 415},
+		{"batch type on single", "POST", TokenRequestPath, MediaBatchRequest, one, 415},
+		{"single type on batch", "POST", BatchPath, MediaTokenRequest, batch, 415},
+		{"bad content type", "POST", TokenRequestPath, "a/b; =", one, 415},
+		{"short", "POST", TokenRequestPath, MediaTokenRequest, one[:100], 422},
+		{"empty", "POST", TokenRequestPath, MediaTokenRequest, nil, 422},
+		{"long", "POST", TokenRequestPath, MediaTokenRequest, append(one, 0), 413},
+		{"huge", "POST", TokenRequestPath, MediaTokenRequest, make([]byte, 70000), 413},
+		{"wrong token type", "POST", TokenRequestPath, MediaTokenRequest, wrongType, 422},
+		{"unknown key id", "POST", TokenRequestPath, MediaTokenRequest, wrongKey, 422},
+		{"blinded_msg not below n", "POST", TokenRequestPath, MediaTokenRequest, tooBigMsg, 422},
+		{"batch count 0", "POST", BatchPath, MediaBatchRequest, []byte{0, 0}, 400},
+		{"batch over max", "POST", BatchPath, MediaBatchRequest, five, 413},
+		{"batch count over max", "POST", BatchPath, MediaBatchRequest, append([]byte{0, 5}, batch[2:]...), 400},
+		{"batch short", "POST", BatchPath, MediaBatchRequest, batch[:len(batch)-1], 400},
+		{"batch mixed keys", "POST", BatchPath, MediaBatchRequest, mixed, 422},
+		{"batch wrong type", "POST", BatchPath, MediaBatchRequest, append([]byte{0, 1}, wrongType...), 422},
+	} {
+		res := e.do(c.method, c.path, c.ctype, c.body, e.powHeader())
+		if res.code != c.want {
+			t.Errorf("%s: %d, want %d", c.name, res.code, c.want)
+		}
+		if res.code != 405 && len(res.body) != 0 {
+			t.Errorf("%s: body %q", c.name, res.body)
+		}
+	}
+	if e.counter("relay_privacypass_tokens_issued_total") != 0 {
+		t.Fatal("issued on error")
+	}
+	// Media type parameters and case are allowed.
+	if res := e.do("POST", TokenRequestPath, "Application/Private-Token-Request; x=y", one, e.powHeader()); res.code != 200 {
+		t.Fatalf("media type with parameters: %d", res.code)
+	}
+}
+
+func TestIssuancePoW(t *testing.T) {
+	e := newTestEnv(t, nil)
+	reqs, _ := e.requests(1)
+	body := reqs[0].Marshal()
+	post := func(hdr map[string]string) int {
+		return e.do("POST", TokenRequestPath, MediaTokenRequest, body, hdr).code
+	}
+	if code := post(nil); code != 403 {
+		t.Fatalf("missing PoW: %d", code)
+	}
+	if code := post(map[string]string{PoWHeader: "x.y"}); code != 403 {
+		t.Fatalf("bad PoW: %d", code)
+	}
+	h := e.powHeader()
+	if code := post(h); code != 200 {
+		t.Fatalf("good PoW: %d", code)
+	}
+	if code := post(h); code != 403 {
+		t.Fatalf("reused PoW: %d", code)
+	}
+	// Two PoW headers.
+	r := httptest.NewRequest("POST", TokenRequestPath, bytes.NewReader(body))
+	r.RemoteAddr = testRemote
+	r.Header.Set("Content-Type", MediaTokenRequest)
+	r.Header.Add(PoWHeader, e.powHeader()[PoWHeader])
+	r.Header.Add(PoWHeader, e.powHeader()[PoWHeader])
+	w := httptest.NewRecorder()
+	e.iss.Handler().ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatalf("two PoW headers: %d", w.Code)
+	}
+	// Expired.
+	h = e.powHeader()
+	e.clock.Add(PoWLifetime)
+	if code := post(h); code != 403 {
+		t.Fatalf("expired PoW: %d", code)
+	}
+	if e.refused(reasonPoW) != 5 {
+		t.Fatalf("pow refusals %d", e.refused(reasonPoW))
+	}
+
+	// Bits 0: no header needed, and any header is ignored.
+	off := newTestEnv(t, func(c *Config) { c.PoWBits = 0 })
+	reqs, _ = off.requests(1)
+	if res := off.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 200 {
+		t.Fatalf("PoW off: %d", res.code)
+	}
+	if res := off.do("GET", PoWPath, "", nil, nil); res.code != 200 || !strings.Contains(string(res.body), `"bits":0`) {
+		t.Fatalf("PoW off challenge: %d %s", res.code, res.body)
+	}
+}
+
+func TestIssuanceLimit(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.IssuancePerDay = 5; c.BatchMax = 4 })
+	reqs, _ := e.requests(4)
+	batch := MarshalBatchRequest(reqs)
+	if res := e.do("POST", BatchPath, MediaBatchRequest, batch, e.powHeader()); res.code != 200 {
+		t.Fatalf("first batch: %d", res.code)
+	}
+	res := e.do("POST", BatchPath, MediaBatchRequest, batch, e.powHeader())
+	if res.code != 429 {
+		t.Fatalf("over limit: %d", res.code)
+	}
+	retry, err := strconv.Atoi(res.hdr.Get("Retry-After"))
+	if err != nil || retry != 24*3600 {
+		t.Fatalf("Retry-After %q", res.hdr.Get("Retry-After"))
+	}
+	// One more fits.
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), e.powHeader()); res.code != 200 {
+		t.Fatalf("fifth token: %d", res.code)
+	}
+	// Another client has its own budget.
+	r := httptest.NewRequest("POST", TokenRequestPath, bytes.NewReader(reqs[0].Marshal()))
+	r.RemoteAddr = "[2001:db8::1]:5"
+	r.Header.Set("Content-Type", MediaTokenRequest)
+	r.Header.Set(PoWHeader, e.powHeader()[PoWHeader])
+	w := httptest.NewRecorder()
+	e.iss.Handler().ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("other client: %d", w.Code)
+	}
+	// A day later the budget is back.
+	e.clock.Add(25 * time.Hour)
+	if res := e.do("POST", BatchPath, MediaBatchRequest, batch, e.powHeader()); res.code != 200 {
+		t.Fatalf("next day: %d", res.code)
+	}
+	// No client address.
+	r = httptest.NewRequest("POST", TokenRequestPath, bytes.NewReader(reqs[0].Marshal()))
+	r.RemoteAddr = "pipe"
+	r.Header.Set("Content-Type", MediaTokenRequest)
+	w = httptest.NewRecorder()
+	e.iss.Handler().ServeHTTP(w, r)
+	if w.Code != 400 {
+		t.Fatalf("no address: %d", w.Code)
+	}
+}
+
+func TestIssuanceTablesFull(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.LimitTableSize = 1; c.PoWUsedSize = 1 })
+	reqs, _ := e.requests(1)
+	body := reqs[0].Marshal()
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, body, e.powHeader()); res.code != 200 {
+		t.Fatal(res.code)
+	}
+	// The used-challenge table is full.
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, body, e.powHeader()); res.code != 503 || res.hdr.Get("Retry-After") == "" {
+		t.Fatalf("PoW table full: %d", res.code)
+	}
+	// The limit table is full.
+	off := newTestEnv(t, func(c *Config) { c.LimitTableSize = 1; c.PoWBits = 0 })
+	reqs, _ = off.requests(1)
+	if res := off.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 200 {
+		t.Fatal(res.code)
+	}
+	r := httptest.NewRequest("POST", TokenRequestPath, bytes.NewReader(reqs[0].Marshal()))
+	r.RemoteAddr = "203.0.113.9:1"
+	r.Header.Set("Content-Type", MediaTokenRequest)
+	w := httptest.NewRecorder()
+	off.iss.Handler().ServeHTTP(w, r)
+	if w.Code != 503 {
+		t.Fatalf("limit table full: %d", w.Code)
+	}
+}
+
+func TestIssuanceStoreFull(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.SpentCap = 1; c.PoWBits = 0 })
+	if err := e.iss.Authenticate(context.Background(), e.token().AuthorizationValue()); err != nil {
+		t.Fatal(err)
+	}
+	reqs, _ := e.requests(1)
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 503 {
+		t.Fatalf("store full: %d", res.code)
+	}
+}
+
+func TestNoIssuingKey(t *testing.T) {
+	e := newTestEnv(t, func(c *Config) { c.PoWBits = 0 })
+	reqs, _ := e.requests(1)
+	_ = e.iss.Close()
+	if res := e.do("POST", TokenRequestPath, MediaTokenRequest, reqs[0].Marshal(), nil); res.code != 503 {
+		t.Fatalf("closed: %d", res.code)
+	}
+	if res := e.do("GET", DirectoryPath, "", nil, nil); res.code != 200 || len(directoryOf(t, res.body).TokenKeys) != 0 {
+		t.Fatal("closed directory")
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
+	if retryAfter(0) != "1" || retryAfter(1500*time.Millisecond) != "2" || retryAfter(time.Hour) != "3600" {
+		t.Fatal("retryAfter")
+	}
+}
+
+func FuzzIssuanceBody(f *testing.F) {
+	f.Add([]byte{0, 1}, true)
+	f.Add(MarshalBatchRequest([]*TokenRequest{{TruncatedKeyID: 1}}), true)
+	f.Add((&TokenRequest{}).Marshal(), false)
+	e := newFuzzEnv(f)
+	f.Fuzz(func(t *testing.T, body []byte, isBatch bool) {
+		path, ctype := TokenRequestPath, MediaTokenRequest
+		if isBatch {
+			path, ctype = BatchPath, MediaBatchRequest
+		}
+		r := httptest.NewRequest("POST", path, bytes.NewReader(body))
+		r.RemoteAddr = testRemote
+		r.Header.Set("Content-Type", ctype)
+		w := httptest.NewRecorder()
+		e.Handler().ServeHTTP(w, r)
+		switch w.Code {
+		case 200:
+			n := 1
+			if isBatch {
+				n = int(binary.BigEndian.Uint16(body))
+			}
+			if w.Body.Len() != n*Nk {
+				t.Fatalf("response of %d bytes for %d requests", w.Body.Len(), n)
+			}
+		case 400, 413, 422:
+		default:
+			t.Fatalf("status %d", w.Code)
+		}
+	})
+}
+
+// newFuzzEnv makes an Issuer for a fuzz target, with proof of work and limits off.
+func newFuzzEnv(f *testing.F) *Issuer {
+	pool := &pptest.Generator{}
+	iss, err := New(Config{
+		PublicName:  testName,
+		KeyDir:      f.TempDir(),
+		BatchMax:    4,
+		Now:         func() time.Time { return testEpoch },
+		GenerateKey: pool.Generate,
+	})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(func() { _ = iss.Close() })
+	return iss
+}

@@ -1,0 +1,264 @@
+package privacypass
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cloudflare/circl/blindsign/blindrsa"
+)
+
+// Key directory layout (RELAY_KEY_DIR), one relay per directory:
+//
+//	key-<not-before unix seconds>.pem   PKCS#8 RSA-2048 private key, mode 0600
+//	spent-<token_key_id hex>.db        spent-nonce store of that key (bbolt), mode 0600
+//
+// A key's not-before is when it starts issuing. Key files are written to a temporary file, synced,
+// renamed into place and the directory synced, so a crash never leaves a partial key.
+
+const (
+	// DefaultRotation is the default rotation period P.
+	DefaultRotation = 30 * 24 * time.Hour
+	// PublishAhead is how long before it starts issuing a key appears in the directory.
+	PublishAhead = 48 * time.Hour
+	// MaxPublished is the most keys the directory lists at once.
+	MaxPublished = 3
+
+	keyPrefix   = "key-"
+	keySuffix   = ".pem"
+	spentPrefix = "spent-"
+	spentSuffix = ".db"
+	tmpPrefix   = ".tmp-"
+)
+
+type key struct {
+	notBefore time.Time
+	priv      *rsa.PrivateKey
+	spki      []byte
+	id        [32]byte
+	signer    blindrsa.Signer
+	path      string
+	store     *spentStore // nil when loaded read-only
+}
+
+func (k *key) truncatedID() byte { return k.id[31] }
+
+func (k *key) spentPath(dir string) string {
+	return filepath.Join(dir, spentPrefix+hex.EncodeToString(k.id[:])+spentSuffix)
+}
+
+func newKey(priv *rsa.PrivateKey, notBefore time.Time, path string) (*key, error) {
+	if err := priv.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid key: %w", err)
+	}
+	der, err := MarshalSPKI(&priv.PublicKey)
+	if err != nil {
+		return nil, err
+	}
+	return &key{
+		notBefore: notBefore,
+		priv:      priv,
+		spki:      der,
+		id:        KeyID(der),
+		signer:    blindrsa.NewSigner(priv),
+		path:      path,
+	}, nil
+}
+
+// keyFileName returns the file name of a key that starts issuing at notBefore.
+func keyFileName(notBefore time.Time) string {
+	return keyPrefix + strconv.FormatInt(notBefore.Unix(), 10) + keySuffix
+}
+
+// parseKeyFileName returns the not-before of a key file name.
+func parseKeyFileName(name string) (time.Time, bool) {
+	s, ok := strings.CutPrefix(name, keyPrefix)
+	if !ok {
+		return time.Time{}, false
+	}
+	s, ok = strings.CutSuffix(s, keySuffix)
+	if !ok || s == "" || strings.TrimLeft(s, "0123456789") != "" {
+		return time.Time{}, false
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(v, 0), true
+}
+
+// loadKeys reads every key file in dir, sorted by not-before, oldest first.
+func loadKeys(dir string) ([]*key, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var keys []*key
+	for _, e := range entries {
+		nb, ok := parseKeyFileName(e.Name())
+		if !ok || !e.Type().IsRegular() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		k, err := readKeyFile(path, nb)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", e.Name(), err)
+		}
+		keys = append(keys, k)
+	}
+	sortKeys(keys)
+	return keys, nil
+}
+
+// sortKeys sorts keys by not-before, oldest first.
+func sortKeys(keys []*key) {
+	sort.Slice(keys, func(i, j int) bool { return keys[i].notBefore.Before(keys[j].notBefore) })
+}
+
+func readKeyFile(path string, notBefore time.Time) (*key, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // path is a key file name inside the configured key dir
+	if err != nil {
+		return nil, err
+	}
+	block, rest := pem.Decode(b)
+	if block == nil || block.Type != "PRIVATE KEY" || len(strings.TrimSpace(string(rest))) != 0 {
+		return nil, errors.New("not a PKCS#8 PEM private key")
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	priv, ok := parsed.(*rsa.PrivateKey)
+	if !ok {
+		return nil, errKeyType
+	}
+	return newKey(priv, notBefore, path)
+}
+
+// encodeKeyPEM returns the PKCS#8 PEM encoding of priv.
+func encodeKeyPEM(priv *rsa.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+// writeFileAtomic writes data to path with mode 0600: temporary file, fsync, rename, fsync of the
+// directory.
+func writeFileAtomic(path string, data []byte) (err error) {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, tmpPrefix+"*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err = f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir) //nolint:gosec // the configured key dir
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
+}
+
+// removeFile deletes path and syncs its directory. A missing file is not an error.
+func removeFile(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// generateRSAKey makes a new issuer key.
+func generateRSAKey() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 8*Nk)
+}
+
+// schedule holds the rotation rules. All times are truncated to seconds.
+type schedule struct {
+	period time.Duration
+}
+
+// retiresAt is when a key stops verifying and is deleted: two periods after it starts issuing.
+func (s schedule) retiresAt(k *key) time.Time { return k.notBefore.Add(2 * s.period) }
+
+// publishedAt is when a key appears in the directory.
+func (s schedule) publishedAt(k *key) time.Time { return k.notBefore.Add(-PublishAhead) }
+
+// live returns the keys that have not retired at now.
+func (s schedule) live(keys []*key, now time.Time) []*key {
+	var out []*key
+	for _, k := range keys {
+		if now.Before(s.retiresAt(k)) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// issuing returns the key that issues at now: the newest key whose not-before has passed, if its
+// issuing period has not ended. keys are sorted oldest first.
+func (s schedule) issuing(keys []*key, now time.Time) *key {
+	for i := len(keys) - 1; i >= 0; i-- {
+		k := keys[i]
+		if !k.notBefore.After(now) {
+			if now.Before(k.notBefore.Add(s.period)) {
+				return k
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// published returns the keys the directory lists at now, newest first, at most MaxPublished. A
+// client uses the first one whose not-before has passed (RFC 9578 section 4), which is the issuing
+// key.
+func (s schedule) published(keys []*key, now time.Time) []*key {
+	var out []*key
+	for i := len(keys) - 1; i >= 0 && len(out) < MaxPublished; i-- {
+		k := keys[i]
+		if !now.Before(s.publishedAt(k)) && now.Before(s.retiresAt(k)) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
