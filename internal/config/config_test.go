@@ -46,6 +46,15 @@ var base = env{
 	"RELAY_STATIC_TOKENS": tokenA,
 }
 
+// local is the test setup of docs/configuration.md: plain HTTP without authentication, on
+// loopback.
+var local = env{
+	"RELAY_LISTEN_ADDR":           "127.0.0.1:8080",
+	"RELAY_UNSAFE_PLAINTEXT":      "true",
+	"RELAY_AUTH":                  "none",
+	"RELAY_ALLOW_UNAUTHENTICATED": "true",
+}
+
 func mustLoad(t *testing.T, e env) *Config {
 	t.Helper()
 	c, err := Load(e.getenv)
@@ -134,6 +143,7 @@ func TestEveryVariable(t *testing.T) {
 		"RELAY_ACME_CACHE_DIR":         "/data/acme",
 		"RELAY_ACME_DIRECTORY_URL":     "https://acme-staging-v02.api.letsencrypt.org/directory",
 		"RELAY_UNSAFE_PLAINTEXT":       "0",
+		"RELAY_UNSAFE_PUBLIC_LISTENER": "false",
 		"RELAY_AUTH":                   "Static, privacypass",
 		"RELAY_STATIC_TOKENS":          tokenA + " , " + tokenA,
 		"RELAY_STATIC_TOKENS_FILE":     tokens,
@@ -155,7 +165,7 @@ func TestEveryVariable(t *testing.T) {
 		"RELAY_MAX_TUNNELS":            "128",
 		"RELAY_SELF_ADDRS":             "203.0.113.7, 2001:db8::1, ::ffff:198.51.100.9",
 		"RELAY_DENY_CIDRS":             "198.51.100.77/24,2001:db8:1::/48,198.51.100.0/24,::ffff:10.0.0.0/104",
-		"RELAY_ALLOW_CIDRS":            "127.0.0.1/32",
+		"RELAY_ALLOW_CIDRS":            "127.0.0.1/32, ::1, 10.1.2.3/16, ::ffff:192.168.7.0/120, fd00:1234::/32",
 		"RELAY_METRICS_ADDR":           "127.0.0.1:9090",
 		"RELAY_METRICS_ALLOW_PUBLIC":   "false",
 		"RELAY_LOG":                    "DEBUG",
@@ -189,7 +199,7 @@ func TestEveryVariable(t *testing.T) {
 		MaxTunnels:          128,
 		SelfAddrs:           prefixes(t, "203.0.113.7/32", "2001:db8::1/128", "198.51.100.9/32"),
 		DenyCIDRs:           prefixes(t, "198.51.100.0/24", "2001:db8:1::/48", "10.0.0.0/8"),
-		AllowCIDRs:          prefixes(t, "127.0.0.1/32"),
+		AllowCIDRs:          prefixes(t, "127.0.0.1/32", "::1/128", "10.1.0.0/16", "192.168.7.0/24", "fd00:1234::/32"),
 		MetricsAddr:         "127.0.0.1:9090",
 		LogLevel:            LogDebug,
 		LogFormat:           LogJSON,
@@ -200,8 +210,10 @@ func TestEveryVariable(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("config:\n got %#v\nwant %#v", got, want)
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "RELAY_ALLOW_CIDRS") {
-		t.Errorf("warnings = %q, want one about RELAY_ALLOW_CIDRS", warnings)
+	// Proof of work and the issuance limit are both off, and an allow list is set.
+	if len(warnings) != 2 || !strings.Contains(warnings[0], "tokens are free") ||
+		!strings.Contains(warnings[1], "RELAY_ALLOW_CIDRS") {
+		t.Errorf("warnings = %q, want free tokens and RELAY_ALLOW_CIDRS", warnings)
 	}
 	if got := got.StaticTokenValues(); !slices.Equal(got, []string{tokenA, tokenB}) {
 		t.Errorf("StaticTokenValues = %d tokens, want tokenA and tokenB", len(got))
@@ -239,16 +251,89 @@ func TestValid(t *testing.T) {
 					t.Errorf("TLS = %v %q %q", c.ACME, c.TLSCertFile, c.TLSKeyFile)
 				}
 			}},
-		{"plaintext needs no name for static", env{"RELAY_UNSAFE_PLAINTEXT": "true", "RELAY_AUTH": "static", "RELAY_STATIC_TOKENS": tokenA, "RELAY_LISTEN_ADDR": "127.0.0.1:0"},
+		{"plaintext and none on loopback need no name", env{"RELAY_UNSAFE_PLAINTEXT": "1", "RELAY_AUTH": "none", "RELAY_ALLOW_UNAUTHENTICATED": "True", "RELAY_LISTEN_ADDR": "127.0.0.1:0"},
 			func(t *testing.T, c *Config) {
-				if !c.UnsafePlaintext || c.PublicName != "" || len(c.Warnings) != 1 {
-					t.Errorf("plaintext = %v, name %q, warnings %q", c.UnsafePlaintext, c.PublicName, c.Warnings)
+				if !c.UnsafePlaintext || c.PublicName != "" || !c.HasAuth(AuthNone) || !c.AllowUnauthenticated || len(c.Warnings) != 2 {
+					t.Errorf("plaintext = %v, name %q, auth = %v, warnings %q", c.UnsafePlaintext, c.PublicName, c.Auth, c.Warnings)
 				}
 			}},
-		{"none with the explicit flag", env{"RELAY_UNSAFE_PLAINTEXT": "1", "RELAY_AUTH": "none", "RELAY_ALLOW_UNAUTHENTICATED": "True"},
+		{"plaintext with privacypass on IPv6 loopback", env{"RELAY_UNSAFE_PLAINTEXT": "true", "RELAY_PUBLIC_NAME": "relay.test", "RELAY_LISTEN_ADDR": "[::1]:8080"},
 			func(t *testing.T, c *Config) {
-				if !c.HasAuth(AuthNone) || !c.AllowUnauthenticated || len(c.Warnings) != 2 {
+				if !c.UnsafePlaintext || !c.HasAuth(AuthPrivacyPass) || len(c.Warnings) != 1 {
+					t.Errorf("plaintext = %v, auth = %v, warnings %q", c.UnsafePlaintext, c.Auth, c.Warnings)
+				}
+			}},
+		{"none with TLS on localhost", base.with("RELAY_AUTH", "none", "RELAY_STATIC_TOKENS", "", "RELAY_ALLOW_UNAUTHENTICATED", "true", "RELAY_LISTEN_ADDR", "LocalHost:8443"),
+			func(t *testing.T, c *Config) {
+				if !c.HasAuth(AuthNone) || len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], "open proxy") {
 					t.Errorf("auth = %v, warnings %q", c.Auth, c.Warnings)
+				}
+			}},
+		{"plaintext and none on every interface with the override", local.with("RELAY_LISTEN_ADDR", ":8080", "RELAY_UNSAFE_PUBLIC_LISTENER", "true"),
+			func(t *testing.T, c *Config) {
+				if !c.UnsafePublicListener || len(c.Warnings) != 3 ||
+					!strings.Contains(c.Warnings[2], "RELAY_UNSAFE_PUBLIC_LISTENER is on: RELAY_UNSAFE_PLAINTEXT and RELAY_AUTH=none") {
+					t.Errorf("override = %v, warnings %q", c.UnsafePublicListener, c.Warnings)
+				}
+			}},
+		{"the override without a use", base.with("RELAY_UNSAFE_PUBLIC_LISTENER", "true"),
+			func(t *testing.T, c *Config) {
+				if len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], "has no effect") {
+					t.Errorf("warnings %q", c.Warnings)
+				}
+			}},
+		{"the override on loopback", local.with("RELAY_UNSAFE_PUBLIC_LISTENER", "true"),
+			func(t *testing.T, c *Config) {
+				if len(c.Warnings) != 3 || !strings.Contains(c.Warnings[2], "has no effect") {
+					t.Errorf("warnings %q", c.Warnings)
+				}
+			}},
+		{"free tokens give a warning", env{"RELAY_PUBLIC_NAME": "relay.example.com", "RELAY_ACME": "true", "RELAY_POW_BITS": "0", "RELAY_ISSUANCE_PER_DAY": "0"},
+			func(t *testing.T, c *Config) {
+				if len(c.Warnings) != 1 || !strings.Contains(c.Warnings[0], "RELAY_POW_BITS=0 and RELAY_ISSUANCE_PER_DAY=0") {
+					t.Errorf("warnings %q", c.Warnings)
+				}
+			}},
+		{"proof of work off alone gives none", env{"RELAY_PUBLIC_NAME": "relay.example.com", "RELAY_ACME": "true", "RELAY_POW_BITS": "0"},
+			func(t *testing.T, c *Config) {
+				if len(c.Warnings) != 0 {
+					t.Errorf("warnings %q", c.Warnings)
+				}
+			}},
+		{"free tokens without privacypass give none", base.with("RELAY_POW_BITS", "0", "RELAY_ISSUANCE_PER_DAY", "0"),
+			func(t *testing.T, c *Config) {
+				if len(c.Warnings) != 0 {
+					t.Errorf("warnings %q", c.Warnings)
+				}
+			}},
+		{"a name with a trailing dot", base.with("RELAY_PUBLIC_NAME", "Relay.Example.COM."),
+			func(t *testing.T, c *Config) {
+				if c.PublicName != "relay.example.com" {
+					t.Errorf("PublicName = %q", c.PublicName)
+				}
+			}},
+		{"the shortest duration", base.with("RELAY_DIAL_TIMEOUT", "1ms", "RELAY_IDLE_TIMEOUT", "1000us"),
+			func(t *testing.T, c *Config) {
+				if c.DialTimeout != time.Millisecond || c.IdleTimeout != time.Millisecond {
+					t.Errorf("got %s %s", c.DialTimeout, c.IdleTimeout)
+				}
+			}},
+		{"tunnel bytes above 32 bits", base.with("RELAY_MAX_TUNNEL_BYTES", "9223372036854775807"),
+			func(t *testing.T, c *Config) {
+				if c.MaxTunnelBytes != 1<<63-1 {
+					t.Errorf("MaxTunnelBytes = %d", c.MaxTunnelBytes)
+				}
+			}},
+		{"metrics next to a listener on port zero", base.with("RELAY_LISTEN_ADDR", "127.0.0.1:0", "RELAY_METRICS_ADDR", "127.0.0.1:9090"),
+			func(t *testing.T, c *Config) {
+				if c.MetricsAddr != "127.0.0.1:9090" {
+					t.Errorf("MetricsAddr = %q", c.MetricsAddr)
+				}
+			}},
+		{"allow list at the edges of the test ranges", base.with("RELAY_ALLOW_CIDRS", "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7,::1/128"),
+			func(t *testing.T, c *Config) {
+				if len(c.AllowCIDRs) != 7 || len(c.Warnings) != 1 {
+					t.Errorf("AllowCIDRs = %v, warnings %q", c.AllowCIDRs, c.Warnings)
 				}
 			}},
 		{"static cert files without a name", env{"RELAY_TLS_CERT_FILE": "c", "RELAY_TLS_KEY_FILE": "k", "RELAY_AUTH": "static", "RELAY_STATIC_TOKENS": tokenA},
@@ -319,7 +404,18 @@ func TestInvalid(t *testing.T) {
 		{"listen addr without port", base.with("RELAY_LISTEN_ADDR", "0.0.0.0"), "RELAY_LISTEN_ADDR", "is not host:port"},
 		{"listen addr with a named port", base.with("RELAY_LISTEN_ADDR", ":https"), "RELAY_LISTEN_ADDR", "port"},
 		{"listen addr port too big", base.with("RELAY_LISTEN_ADDR", ":65536"), "RELAY_LISTEN_ADDR", "port"},
-		{"listen addr is a URL", base.with("RELAY_LISTEN_ADDR", "https://relay.example.com:443"), "RELAY_LISTEN_ADDR", "host"},
+		{"listen addr is a URL", base.with("RELAY_LISTEN_ADDR", "https://relay.example.com:443"), "RELAY_LISTEN_ADDR", "is not host:port"},
+		{"listen addr port with a plus sign", base.with("RELAY_LISTEN_ADDR", ":+443"), "RELAY_LISTEN_ADDR", "port"},
+		{"listen addr port minus zero", base.with("RELAY_LISTEN_ADDR", ":-0"), "RELAY_LISTEN_ADDR", "port"},
+		{"listen addr port with a space", base.with("RELAY_LISTEN_ADDR", ": 443"), "RELAY_LISTEN_ADDR", "port"},
+		{"listen addr without a port number", base.with("RELAY_LISTEN_ADDR", "127.0.0.1:"), "RELAY_LISTEN_ADDR", "port"},
+		{"listen addr host with a space", base.with("RELAY_LISTEN_ADDR", "my host:443"), "RELAY_LISTEN_ADDR", "has a host that is not an address or a name"},
+		{"listen addr host with a path", base.with("RELAY_LISTEN_ADDR", "relay.example.com/x:443"), "RELAY_LISTEN_ADDR", "has a host that is not an address or a name"},
+		{"listen addr host with a line break", base.with("RELAY_LISTEN_ADDR", "127.0.0.1\r\nX:443"), "RELAY_LISTEN_ADDR", "has a host that is not an address or a name"},
+		{"listen addr host with a NUL", base.with("RELAY_LISTEN_ADDR", "a\x00b:443"), "RELAY_LISTEN_ADDR", "has a host that is not an address or a name"},
+		{"public name is only a dot", base.with("RELAY_PUBLIC_NAME", "."), "RELAY_PUBLIC_NAME", `"." is not a DNS name`},
+		{"public name is only a dot, static with cert files", env{"RELAY_TLS_CERT_FILE": "c", "RELAY_TLS_KEY_FILE": "k", "RELAY_AUTH": "static", "RELAY_STATIC_TOKENS": tokenA, "RELAY_PUBLIC_NAME": " . "}, "RELAY_PUBLIC_NAME", `"." is not a DNS name`},
+		{"public name is two dots", base.with("RELAY_PUBLIC_NAME", ".."), "RELAY_PUBLIC_NAME", "label"},
 		{"public name is a URL", base.with("RELAY_PUBLIC_NAME", "https://relay.example.com"), "RELAY_PUBLIC_NAME", "not a DNS name"},
 		{"public name has a port", base.with("RELAY_PUBLIC_NAME", "relay.example.com:443"), "RELAY_PUBLIC_NAME", "not a DNS name"},
 		{"public name is an IPv4 address", base.with("RELAY_PUBLIC_NAME", "203.0.113.7"), "RELAY_PUBLIC_NAME", "IP address"},
@@ -341,11 +437,21 @@ func TestInvalid(t *testing.T) {
 		{"ACME and cert files", base.with("RELAY_TLS_CERT_FILE", "c.pem", "RELAY_TLS_KEY_FILE", "k.pem"), "RELAY_ACME", "Pick one"},
 		{"plaintext and ACME", base.with("RELAY_UNSAFE_PLAINTEXT", "true"), "RELAY_UNSAFE_PLAINTEXT", "Pick one"},
 		{"plaintext and cert files", base.with("RELAY_ACME", "", "RELAY_UNSAFE_PLAINTEXT", "true", "RELAY_TLS_CERT_FILE", "c.pem", "RELAY_TLS_KEY_FILE", "k.pem"), "RELAY_UNSAFE_PLAINTEXT", "Pick one"},
+		{"plaintext with static tokens, even on loopback", env{"RELAY_UNSAFE_PLAINTEXT": "true", "RELAY_AUTH": "static", "RELAY_STATIC_TOKENS": tokenA, "RELAY_LISTEN_ADDR": "127.0.0.1:8080"}, "RELAY_UNSAFE_PLAINTEXT", "RELAY_AUTH=static"},
+		{"plaintext with static tokens and the override", env{"RELAY_UNSAFE_PLAINTEXT": "true", "RELAY_AUTH": "static,privacypass", "RELAY_PUBLIC_NAME": "relay.test", "RELAY_STATIC_TOKENS": tokenA, "RELAY_LISTEN_ADDR": ":8080", "RELAY_UNSAFE_PUBLIC_LISTENER": "true"}, "RELAY_UNSAFE_PLAINTEXT", "RELAY_AUTH=static"},
+		{"plaintext on the default listener", local.with("RELAY_LISTEN_ADDR", "", "RELAY_AUTH", "", "RELAY_ALLOW_UNAUTHENTICATED", "", "RELAY_PUBLIC_NAME", "relay.test"), "RELAY_LISTEN_ADDR", `":443" is not a loopback address, as needed with RELAY_UNSAFE_PLAINTEXT.`},
+		{"plaintext on every interface", local.with("RELAY_LISTEN_ADDR", "0.0.0.0:8080"), "RELAY_LISTEN_ADDR", "as needed with RELAY_UNSAFE_PLAINTEXT and RELAY_AUTH=none"},
+		{"plaintext on a private address", local.with("RELAY_LISTEN_ADDR", "192.168.1.10:8080"), "RELAY_LISTEN_ADDR", "RELAY_UNSAFE_PUBLIC_LISTENER=true"},
+		{"plaintext on a host name", local.with("RELAY_LISTEN_ADDR", "relay.internal:8080"), "RELAY_LISTEN_ADDR", "not a loopback address"},
+		{"plaintext on a name that only starts with localhost", local.with("RELAY_LISTEN_ADDR", "localhost.example.com:8080"), "RELAY_LISTEN_ADDR", "not a loopback address"},
+		{"plaintext with the override off", local.with("RELAY_LISTEN_ADDR", ":8080", "RELAY_UNSAFE_PUBLIC_LISTENER", "false"), "RELAY_LISTEN_ADDR", "not a loopback address"},
+		{"override bool", local.with("RELAY_LISTEN_ADDR", ":8080", "RELAY_UNSAFE_PUBLIC_LISTENER", "yes"), "RELAY_UNSAFE_PUBLIC_LISTENER", "boolean"},
 		{"ACME email is not an address", base.with("RELAY_ACME_EMAIL", "ops"), "RELAY_ACME_EMAIL", "email"},
 		{"ACME email with a display name", base.with("RELAY_ACME_EMAIL", "Ops <ops@example.com>"), "RELAY_ACME_EMAIL", "email"},
 		{"ACME directory over http", base.with("RELAY_ACME_DIRECTORY_URL", "http://acme.example.com/dir"), "RELAY_ACME_DIRECTORY_URL", "https://"},
 		{"ACME directory without a host", base.with("RELAY_ACME_DIRECTORY_URL", "https:///dir"), "RELAY_ACME_DIRECTORY_URL", "no host"},
 		{"ACME directory that does not parse", base.with("RELAY_ACME_DIRECTORY_URL", "https://exa mple.com/%zz"), "RELAY_ACME_DIRECTORY_URL", "not a URL"},
+		{"ACME directory over http with a password", base.with("RELAY_ACME_DIRECTORY_URL", "http://user:hunter2@example.com/x"), "RELAY_ACME_DIRECTORY_URL", "user name or password"},
 		{"ACME bool is yes", base.with("RELAY_ACME", "yes"), "RELAY_ACME", "boolean"},
 		{"plaintext bool is on", base.with("RELAY_UNSAFE_PLAINTEXT", "on"), "RELAY_UNSAFE_PLAINTEXT", "boolean"},
 
@@ -369,7 +475,9 @@ func TestInvalid(t *testing.T) {
 		{"empty static token entry", base.with("RELAY_STATIC_TOKENS", tokenA+",,"+tokenB), "RELAY_STATIC_TOKENS", "token 2 is empty"},
 		{"tokens file missing", base.with("RELAY_STATIC_TOKENS", "", "RELAY_STATIC_TOKENS_FILE", "/does/not/exist/tokens"), "RELAY_STATIC_TOKENS_FILE", "cannot open"},
 		{"allow unauthenticated bool", base.with("RELAY_ALLOW_UNAUTHENTICATED", "2"), "RELAY_ALLOW_UNAUTHENTICATED", "boolean"},
-		{"allow unauthenticated bool with none", base.with("RELAY_AUTH", "none", "RELAY_ALLOW_UNAUTHENTICATED", "yes"), "RELAY_ALLOW_UNAUTHENTICATED", "boolean"},
+		{"allow unauthenticated bool with none", local.with("RELAY_ALLOW_UNAUTHENTICATED", "yes"), "RELAY_ALLOW_UNAUTHENTICATED", "boolean"},
+		{"none with TLS on the default listener", base.with("RELAY_AUTH", "none", "RELAY_STATIC_TOKENS", "", "RELAY_ALLOW_UNAUTHENTICATED", "true"), "RELAY_LISTEN_ADDR", `":443" is not a loopback address, as needed with RELAY_AUTH=none.`},
+		{"none with TLS on a public address", base.with("RELAY_AUTH", "none", "RELAY_STATIC_TOKENS", "", "RELAY_ALLOW_UNAUTHENTICATED", "true", "RELAY_LISTEN_ADDR", "203.0.113.7:443"), "RELAY_LISTEN_ADDR", "not a loopback address"},
 
 		// Privacy Pass.
 		{"rotation shorter than 72h", base.with("RELAY_KEY_ROTATION", "71h59m"), "RELAY_KEY_ROTATION", "72h"},
@@ -392,7 +500,11 @@ func TestInvalid(t *testing.T) {
 		// Tunnel limits.
 		{"tunnel bytes zero", base.with("RELAY_MAX_TUNNEL_BYTES", "0"), "RELAY_MAX_TUNNEL_BYTES", "too small"},
 		{"tunnel bytes with a unit", base.with("RELAY_MAX_TUNNEL_BYTES", "16MiB"), "RELAY_MAX_TUNNEL_BYTES", "whole number"},
+		{"tunnel bytes negative", base.with("RELAY_MAX_TUNNEL_BYTES", "-1"), "RELAY_MAX_TUNNEL_BYTES", "too small"},
+		{"tunnel bytes overflow", base.with("RELAY_MAX_TUNNEL_BYTES", "9223372036854775808"), "RELAY_MAX_TUNNEL_BYTES", "whole number"},
 		{"tunnel lifetime zero", base.with("RELAY_TUNNEL_LIFETIME", "0s"), "RELAY_TUNNEL_LIFETIME", "greater than zero"},
+		{"dial timeout under a millisecond", base.with("RELAY_DIAL_TIMEOUT", "500us"), "RELAY_DIAL_TIMEOUT", `"500us" is too short (the shortest value is 1ms)`},
+		{"idle timeout of a nanosecond", base.with("RELAY_IDLE_TIMEOUT", "1ns"), "RELAY_IDLE_TIMEOUT", "the shortest value is 1ms"},
 		{"tunnel lifetime without a unit", base.with("RELAY_TUNNEL_LIFETIME", "60"), "RELAY_TUNNEL_LIFETIME", "1m0s"},
 		{"idle timeout negative", base.with("RELAY_IDLE_TIMEOUT", "-15s"), "RELAY_IDLE_TIMEOUT", "greater than zero"},
 		{"header timeout junk", base.with("RELAY_HEADER_TIMEOUT", "soon"), "RELAY_HEADER_TIMEOUT", "not a duration"},
@@ -410,6 +522,18 @@ func TestInvalid(t *testing.T) {
 		{"deny CIDR list with a stray comma", base.with("RELAY_DENY_CIDRS", "10.0.0.0/8,,192.0.2.0/24"), "RELAY_DENY_CIDRS", "entry 2 is empty"},
 		{"deny CIDR separated by spaces", base.with("RELAY_DENY_CIDRS", "10.0.0.0/8 192.0.2.0/24"), "RELAY_DENY_CIDRS", "entry 1"},
 		{"allow CIDR junk", base.with("RELAY_ALLOW_CIDRS", "all"), "RELAY_ALLOW_CIDRS", "entry 1"},
+		{"allow everything", base.with("RELAY_ALLOW_CIDRS", "0.0.0.0/0"), "RELAY_ALLOW_CIDRS", `"0.0.0.0/0" is not inside a loopback or private range`},
+		{"allow everything over IPv6", base.with("RELAY_ALLOW_CIDRS", "::/0"), "RELAY_ALLOW_CIDRS", `"::/0" is not inside`},
+		{"allow a public address", base.with("RELAY_ALLOW_CIDRS", "127.0.0.0/8,8.8.8.8"), "RELAY_ALLOW_CIDRS", `"8.8.8.8/32" is not inside`},
+		{"allow a public IPv6 network", base.with("RELAY_ALLOW_CIDRS", "2001:db8::/32"), "RELAY_ALLOW_CIDRS", "not inside"},
+		{"allow wider than a private range", base.with("RELAY_ALLOW_CIDRS", "10.0.0.0/7"), "RELAY_ALLOW_CIDRS", `"10.0.0.0/7" is not inside`},
+		{"allow wider than loopback", base.with("RELAY_ALLOW_CIDRS", "126.0.0.0/7"), "RELAY_ALLOW_CIDRS", "not inside"},
+		{"allow just outside 172.16/12", base.with("RELAY_ALLOW_CIDRS", "172.32.0.0/16"), "RELAY_ALLOW_CIDRS", "not inside"},
+		{"allow link-local", base.with("RELAY_ALLOW_CIDRS", "169.254.169.254"), "RELAY_ALLOW_CIDRS", "not inside"},
+		{"allow IPv6 link-local", base.with("RELAY_ALLOW_CIDRS", "fe80::/10"), "RELAY_ALLOW_CIDRS", "not inside"},
+		{"allow the IPv4-mapped space", base.with("RELAY_ALLOW_CIDRS", "::ffff:0:0/96"), "RELAY_ALLOW_CIDRS", `"0.0.0.0/0" is not inside`},
+		{"allow a mapped range too wide to unmap", base.with("RELAY_ALLOW_CIDRS", "::ffff:0:0/90"), "RELAY_ALLOW_CIDRS", "not inside"},
+		{"allow the reserved range", base.with("RELAY_ALLOW_CIDRS", "240.0.0.0/4"), "RELAY_ALLOW_CIDRS", "not inside"},
 
 		// Metrics and logging.
 		{"metrics on every interface", base.with("RELAY_METRICS_ADDR", ":9090"), "RELAY_METRICS_ADDR", "RELAY_METRICS_ALLOW_PUBLIC"},
@@ -418,6 +542,9 @@ func TestInvalid(t *testing.T) {
 		{"metrics on the unspecified address", base.with("RELAY_METRICS_ADDR", "0.0.0.0:9090"), "RELAY_METRICS_ADDR", "loopback"},
 		{"metrics without a port", base.with("RELAY_METRICS_ADDR", "127.0.0.1"), "RELAY_METRICS_ADDR", "host:port"},
 		{"metrics on port zero", base.with("RELAY_METRICS_ADDR", "127.0.0.1:0"), "RELAY_METRICS_ADDR", "1 to 65535"},
+		{"metrics on the listener's port", base.with("RELAY_METRICS_ADDR", "127.0.0.1:443"), "RELAY_METRICS_ADDR", "uses the port of RELAY_LISTEN_ADDR"},
+		{"metrics on the listener's address", base.with("RELAY_LISTEN_ADDR", "[::1]:8443", "RELAY_METRICS_ADDR", "[::1]:8443"), "RELAY_METRICS_ADDR", "uses the port of RELAY_LISTEN_ADDR"},
+		{"public metrics on the listener's port", base.with("RELAY_LISTEN_ADDR", ":8443", "RELAY_METRICS_ADDR", ":08443", "RELAY_METRICS_ALLOW_PUBLIC", "true"), "RELAY_METRICS_ADDR", "uses the port of RELAY_LISTEN_ADDR"},
 		{"metrics allow public bool", base.with("RELAY_METRICS_ALLOW_PUBLIC", "maybe"), "RELAY_METRICS_ALLOW_PUBLIC", "boolean"},
 		{"log level", base.with("RELAY_LOG", "warn"), "RELAY_LOG", "off, error, info, debug"},
 		{"log level true", base.with("RELAY_LOG", "true"), "RELAY_LOG", "not one of"},
@@ -599,6 +726,54 @@ func TestSecretsStayOutOfMessages(t *testing.T) {
 		"RELAY_STATIC_TOKENS": strings.Join(secrets, ","),
 	})
 	leaks(t, strings.Join(c.Warnings, "\n"))
+
+	// A token pasted into the variable that wants a path. No such file exists, and the
+	// message must not show the "path".
+	for _, s := range append(secrets, tokenA, "/etc/otus-relay/"+tokenB) {
+		_, err := Load(base.with("RELAY_STATIC_TOKENS", "", "RELAY_STATIC_TOKENS_FILE", s).getenv)
+		if got := problems(t, err); len(got) != 1 || got[0].Var != "RELAY_STATIC_TOKENS_FILE" ||
+			!strings.Contains(got[0].Msg, "cannot open the file this variable names") {
+			t.Fatalf("problems = %v", err)
+		}
+		leaks(t, err.Error())
+		if strings.Contains(err.Error(), tokenA) || strings.Contains(err.Error(), tokenB[:12]) {
+			t.Fatalf("message shows the path: %q", err)
+		}
+	}
+}
+
+// TestURLsStayOutOfMessages: a URL may hold a password or a token, so no URL problem repeats
+// the value.
+func TestURLsStayOutOfMessages(t *testing.T) {
+	tests := []struct {
+		value, want string
+	}{
+		{"http://alice:hunter2@example.com/x", "user name or password"}, // not the scheme problem
+		{"https://alice:hunter2@example.com/x", "user name or password"},
+		{"https://hunter2@example.com/x", "user name or password"},
+		{"https://alice:hunter2@/x", "user name or password"},
+		{"https://alice:hunter2@exa mple.com/x", "not a URL"},
+		{"https://alice:hunter2@example.com/%zz", "not a URL"},
+		{"alice:hunter2@example.com/x", "https://"}, // parses with the scheme "alice"
+		{"//alice:hunter2@example.com/x", "user name or password"},
+		{"http://example.com/x?token=hunter2", "https://"},
+		{"https:///x?token=hunter2", "no host"},
+	}
+	for _, name := range []string{"RELAY_KEY_MIRROR", "RELAY_ACME_DIRECTORY_URL"} {
+		for _, tt := range tests {
+			_, err := Load(base.with(name, tt.value).getenv)
+			got := problems(t, err)
+			if len(got) != 1 || got[0].Var != name || !strings.Contains(got[0].Msg, tt.want) {
+				t.Errorf("%s=%q: got %v, want %q", name, tt.value, err, tt.want)
+				continue
+			}
+			for _, part := range []string{"hunter2", "alice", "example", "exa mple"} {
+				if strings.Contains(got[0].Msg, part) {
+					t.Errorf("%s=%q: the message repeats %q: %q", name, tt.value, part, got[0].Msg)
+				}
+			}
+		}
+	}
 }
 
 func TestSecretIsRedactedEverywhere(t *testing.T) {
@@ -612,7 +787,14 @@ func TestSecretIsRedactedEverywhere(t *testing.T) {
 		out = append(out, fmt.Sprintf(verb, c), fmt.Sprintf(verb, *c),
 			fmt.Sprintf(verb, c.StaticTokens), fmt.Sprintf(verb, c.StaticTokens[0]))
 	}
-	out = append(out, fmt.Sprint(c), fmt.Sprintln(c.StaticTokens[1]), c.StaticTokens[0].String())
+	out = append(out, fmt.Sprint(c), fmt.Sprintln(c.StaticTokens[1]), c.StaticTokens[0].String(),
+		c.StaticTokens[0].GoString())
+	if got := c.StaticTokens[0].GoString(); got != "[redacted]" {
+		t.Errorf("GoString = %q", got)
+	}
+	if got, err := c.StaticTokens[0].MarshalText(); err != nil || string(got) != "[redacted]" {
+		t.Errorf("MarshalText = %q, %v", got, err)
+	}
 
 	js, err := json.Marshal(c)
 	if err != nil {
@@ -690,7 +872,7 @@ func TestUnknownVars(t *testing.T) {
 }
 
 func TestLoadEnviron(t *testing.T) {
-	c, err := LoadEnviron([]string{
+	c, warnings, err := LoadEnviron([]string{
 		"HOME=/root",
 		"RELAY_PUBLIC_NAME=relay.example.com",
 		"RELAY_ACME=true",
@@ -709,9 +891,67 @@ func TestLoadEnviron(t *testing.T) {
 		!strings.Contains(c.Warnings[1], "Did you mean RELAY_LOG?") {
 		t.Errorf("warnings = %q", c.Warnings)
 	}
+	if !slices.Equal(warnings, c.Warnings) {
+		t.Errorf("returned warnings = %q, Config has %q", warnings, c.Warnings)
+	}
+}
 
-	if _, err := LoadEnviron([]string{"RELAY_LOGG=debug"}); err == nil {
-		t.Error("LoadEnviron accepted an environment without a TLS source")
+// TestLoadEnvironKeepsHintsOnError: a misspelled required variable fails the load, and the
+// hint that names the mistake must still reach the operator.
+func TestLoadEnvironKeepsHintsOnError(t *testing.T) {
+	c, warnings, err := LoadEnviron([]string{
+		"RELAY_ACME=true",
+		"RELAY_PUBLIC_NAMES=relay.example.com", // one letter too many
+		"RELAY_AUTH=bearer",                    // makes the tokens look unused
+		"RELAY_STATIC_TOKENS=" + tokenA,
+		"RELAY_UNSAFE_PLAINTEXT=false",
+	})
+	if c != nil || err == nil {
+		t.Fatalf("LoadEnviron = %v, %v, want an error", c, err)
+	}
+	var vars []string
+	for _, p := range problems(t, err) {
+		vars = append(vars, p.Var)
+	}
+	if want := []string{"RELAY_PUBLIC_NAME", "RELAY_AUTH"}; !slices.Equal(vars, want) {
+		t.Errorf("problems = %v, want %v", vars, want)
+	}
+	// Only the hint. The warning "static tokens are not used" would be wrong here: RELAY_AUTH
+	// was not understood.
+	want := []string{`"RELAY_PUBLIC_NAMES" is not a setting of the relay and is ignored. Did you mean RELAY_PUBLIC_NAME?`}
+	if !slices.Equal(warnings, want) {
+		t.Errorf("warnings:\n got %q\nwant %q", warnings, want)
+	}
+
+	if _, warnings, err := LoadEnviron([]string{"RELAY_ACME=true"}); err == nil || len(warnings) != 0 {
+		t.Errorf("without unknown variables: warnings %q, error %v", warnings, err)
+	}
+}
+
+func TestKeyDirFromEnv(t *testing.T) {
+	// Nothing but RELAY_KEY_DIR is read, so `otus-relay keys mirror` needs no other setting.
+	var asked []string
+	getenv := func(e env) func(string) string {
+		return func(name string) string {
+			asked = append(asked, name)
+			return e[name]
+		}
+	}
+	if got := KeyDirFromEnv(getenv(env{})); got != "/var/lib/otus-relay/keys" {
+		t.Errorf("default = %q", got)
+	}
+	if got := KeyDirFromEnv(getenv(env{"RELAY_KEY_DIR": "  /data/keys\n", "RELAY_AUTH": "nonsense"})); got != "/data/keys" {
+		t.Errorf("set = %q", got)
+	}
+	if got := KeyDirFromEnv(getenv(env{"RELAY_KEY_DIR": " "})); got != "/var/lib/otus-relay/keys" {
+		t.Errorf("blank = %q", got)
+	}
+	if slices.ContainsFunc(asked, func(n string) bool { return n != "RELAY_KEY_DIR" }) {
+		t.Errorf("KeyDirFromEnv read %v", asked)
+	}
+	// Load gives the same answer.
+	if c := mustLoad(t, base.with("RELAY_KEY_DIR", "/data/keys")); c.KeyDir != "/data/keys" {
+		t.Errorf("Load KeyDir = %q", c.KeyDir)
 	}
 }
 
@@ -739,14 +979,25 @@ func FuzzLoad(f *testing.F) {
 		"https://example.com/keys.json", "ops@example.com", "debug", "json", tokenA, tokenA + "," + tokenB,
 		"\x00", "é", ",", "9999999999999999999999", "1e3", " 5s ", "a=b",
 	}
+	// Two starting points: a self-hosted relay, and the local test setup, where the rules for
+	// unsafe settings apply. The second gets the values that matter for those rules.
+	bases := []env{base, local}
+	unsafe := []string{
+		"true", "none", "static", ":8080", "0.0.0.0:8080", "localhost:1", "127.0.0.1\r\n:1", ":+1", ".",
+		"0.0.0.0/0", "::/0", "fc00::/6", "192.168.0.0/16", "500us", "http://user:hunter2@example.com/x",
+	}
 	for i := range Vars {
 		for _, s := range seeds {
 			f.Add(uint8(i), s) //nolint:gosec // Vars is short.
 		}
+		for _, s := range unsafe {
+			f.Add(uint8(i), s)           //nolint:gosec // Vars is short.
+			f.Add(uint8(len(Vars)+i), s) //nolint:gosec // Vars is short.
+		}
 	}
 	f.Fuzz(func(t *testing.T, which uint8, value string) {
 		name := Vars[int(which)%len(Vars)]
-		e := base.with(name, value)
+		e := bases[int(which)/len(Vars)%len(bases)].with(name, value)
 		c, err := Load(e.getenv)
 		if (c == nil) == (err == nil) {
 			t.Fatalf("Load returned config %v and error %v", c != nil, err)
@@ -772,6 +1023,12 @@ func FuzzLoad(f *testing.F) {
 			if c.KeyRotation < MinKeyRotation || c.BatchMax < 1 || c.PoWBits < 0 || c.PoWBits > 32 {
 				t.Fatalf("accepted out of range values: %+v", c)
 			}
+			checkUnsafeRules(t, c)
+		}
+		if name == "RELAY_KEY_MIRROR" || name == "RELAY_ACME_DIRECTORY_URL" {
+			if v := strings.TrimSpace(value); len(v) >= 8 && err != nil && strings.Contains(msgs, v) {
+				t.Fatalf("message repeats a URL: %q", msgs)
+			}
 		}
 		if name == tokensVar {
 			for _, tok := range strings.Split(value, ",") {
@@ -781,6 +1038,54 @@ func FuzzLoad(f *testing.F) {
 			}
 		}
 	})
+}
+
+// checkUnsafeRules checks, on an accepted Config, the rules that keep test-only settings off
+// public listeners.
+func checkUnsafeRules(t *testing.T, c *Config) {
+	t.Helper()
+	host, port, err := splitHostPort(c.ListenAddr)
+	if err != nil {
+		t.Fatalf("accepted the listen address %q: %v", c.ListenAddr, err)
+	}
+	if strings.ContainsAny(c.ListenAddr, " \t\r\n") {
+		t.Fatalf("accepted a listen address with white space: %q", c.ListenAddr)
+	}
+	loopback := strings.EqualFold(host, "localhost")
+	if ip, err := netip.ParseAddr(host); err == nil {
+		loopback = ip.Unmap().IsLoopback()
+	}
+	if (c.UnsafePlaintext || c.HasAuth(AuthNone)) && !loopback && !c.UnsafePublicListener {
+		t.Fatalf("accepted an unsafe mode on the listener %q", c.ListenAddr)
+	}
+	if c.UnsafePlaintext && c.HasAuth(AuthStatic) {
+		t.Fatal("accepted static tokens over plain HTTP")
+	}
+	if c.UnsafePlaintext && (c.ACME || c.TLSCertFile != "") {
+		t.Fatal("accepted plain HTTP together with a TLS source")
+	}
+	for _, p := range c.AllowCIDRs {
+		a := p.Addr()
+		ok := p.IsValid() && (a.IsLoopback() || a.IsPrivate() ||
+			netip.MustParsePrefix("100.64.0.0/10").Contains(a))
+		// The last address of the prefix must be of the same kind as the first.
+		last := netip.PrefixFrom(a, p.Bits()).Masked().Addr()
+		if b := last.AsSlice(); ok {
+			for i := p.Bits(); i < len(b)*8; i++ {
+				b[i/8] |= 1 << (7 - i%8)
+			}
+			end, _ := netip.AddrFromSlice(b)
+			ok = end.IsLoopback() || end.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(end)
+		}
+		if !ok {
+			t.Fatalf("accepted the allow entry %s", p)
+		}
+	}
+	if c.MetricsAddr != "" {
+		if _, m, err := splitHostPort(c.MetricsAddr); err != nil || m == 0 || m == port {
+			t.Fatalf("accepted the metrics address %q next to %q", c.MetricsAddr, c.ListenAddr)
+		}
+	}
 }
 
 // TestDocsMatchVars keeps the docs and the deployment examples in step with Vars: the
@@ -821,5 +1126,90 @@ func TestDocsMatchVars(t *testing.T) {
 				t.Errorf("%s names %s, which is not a setting of the relay", f, v)
 			}
 		}
+	}
+}
+
+// TestDocsExamplesLoad loads every example the docs and the deployment files give, with a
+// token where they leave a blank for one. An example that the relay refuses is a wrong doc.
+func TestDocsExamplesLoad(t *testing.T) {
+	root := filepath.Join("..", "..")
+	read := func(rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	// fill replaces the placeholders an operator has to fill in.
+	fill := func(name, value string) string {
+		value = strings.Trim(strings.TrimSpace(value), `"`)
+		switch {
+		case name == "RELAY_STATIC_TOKENS" && (value == "" || strings.ContainsAny(value, "<$")):
+			return tokenA
+		case name == "RELAY_SELF_ADDRS" && strings.Contains(value, "$"):
+			return "203.0.113.7,2001:db8::7"
+		}
+		return value
+	}
+	load := func(t *testing.T, what string, e env, wantWarnings int) {
+		t.Helper()
+		if len(e) == 0 {
+			t.Fatalf("%s: no settings found", what)
+		}
+		c, err := Load(e.getenv)
+		if err != nil {
+			t.Fatalf("%s does not load:\n%v", what, err)
+		}
+		if len(c.Warnings) != wantWarnings {
+			t.Errorf("%s: %d warnings, want %d: %q", what, len(c.Warnings), wantWarnings, c.Warnings)
+		}
+	}
+
+	// docs/configuration.md: the sh blocks under "Examples". The last is the local test
+	// setup, which warns about plain HTTP and about no authentication.
+	_, examples, ok := strings.Cut(read("docs/configuration.md"), "\n## Examples\n")
+	if !ok {
+		t.Fatal("docs/configuration.md has no Examples section")
+	}
+	blocks := strings.Split(examples, "```sh\n")[1:]
+	if len(blocks) != 3 {
+		t.Fatalf("found %d examples, want 3", len(blocks))
+	}
+	for i, block := range blocks {
+		block, _, _ = strings.Cut(block, "```")
+		e := env{}
+		for line := range strings.Lines(block) {
+			if name, value, ok := strings.Cut(strings.TrimSpace(line), "="); ok {
+				e[name] = fill(name, value)
+			}
+		}
+		load(t, fmt.Sprintf("docs/configuration.md example %d", i+1), e, []int{0, 0, 2}[i])
+	}
+
+	// deploy/env.example, as shipped and with a token.
+	e := env{}
+	for line := range strings.Lines(read("deploy/env.example")) {
+		line = strings.TrimSpace(line)
+		if name, value, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
+			e[name] = fill(name, value)
+		}
+	}
+	load(t, "deploy/env.example", e, 0)
+
+	// docker-compose.yml: the environment of the service.
+	e = env{}
+	setting := regexp.MustCompile(`^\s+(RELAY_[A-Z0-9_]+):\s*(.*)$`)
+	for line := range strings.Lines(read("docker-compose.yml")) {
+		if m := setting.FindStringSubmatch(strings.TrimRight(line, "\r\n")); m != nil {
+			e[m[1]] = fill(m[1], m[2])
+		}
+	}
+	load(t, "docker-compose.yml", e, 0)
+	if len(mustLoad(t, e).SelfAddrs) == 0 {
+		t.Error("docker-compose.yml does not set RELAY_SELF_ADDRS")
+	}
+	if !strings.Contains(read("docker-compose.yml"), "${RELAY_SELF_ADDRS:?") {
+		t.Error("docker-compose.yml does not require RELAY_SELF_ADDRS")
 	}
 }

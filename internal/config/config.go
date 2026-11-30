@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/mail"
 	"net/netip"
@@ -95,6 +96,7 @@ const (
 	MaxStaticTokenLen = 512
 
 	defaultStateDir         = "/var/lib/otus-relay"
+	defaultKeyDir           = defaultStateDir + "/keys"
 	defaultACMEDirectoryURL = "https://acme-v02.api.letsencrypt.org/directory"
 	maxPoWBits              = 32
 	maxBatchMax             = 1000
@@ -117,7 +119,13 @@ type Config struct {
 	ACMECacheDir     string
 	ACMEDirectoryURL string
 	// UnsafePlaintext makes the main listener plain HTTP. Tests and local development only.
+	// Load accepts it only on a loopback ListenAddr, unless UnsafePublicListener is set, and
+	// never together with AuthStatic.
 	UnsafePlaintext bool
+	// UnsafePublicListener is the operator's word that a listener which is not loopback cannot
+	// be reached from outside (RELAY_UNSAFE_PUBLIC_LISTENER). It lets UnsafePlaintext and
+	// AuthNone run on such a listener.
+	UnsafePublicListener bool
 
 	// Auth lists the enabled modes in the order given, without duplicates.
 	Auth []AuthMode
@@ -147,9 +155,10 @@ type Config struct {
 	MaxTunnels          int
 
 	// Destination rules. Prefixes are masked, and IPv4-mapped IPv6 is unmapped.
-	SelfAddrs  []netip.Prefix
-	DenyCIDRs  []netip.Prefix
-	AllowCIDRs []netip.Prefix // testing only
+	SelfAddrs []netip.Prefix
+	DenyCIDRs []netip.Prefix
+	// AllowCIDRs is for tests only. Every prefix lies inside a loopback or private range.
+	AllowCIDRs []netip.Prefix
 
 	// MetricsAddr is the host:port of the metrics listener, or empty for none.
 	MetricsAddr        string
@@ -161,7 +170,7 @@ type Config struct {
 	ShutdownTimeout time.Duration
 
 	// Warnings lists settings that are valid but risky or without effect. They name variables
-	// and never hold a secret. Print them at startup even when logging is off.
+	// and never hold a secret. Print them to standard error at startup even when logging is off.
 	Warnings []string
 }
 
@@ -191,6 +200,9 @@ func (e *Error) Error() string { return e.Var + ": " + e.Msg }
 //
 // Load cannot see variables it does not ask for. Use LoadEnviron, or UnknownVars, to catch
 // misspelled names.
+//
+// Settings that are only safe on a test machine are errors, not warnings, when the listener can
+// be reached from outside: see checkListener and allowPrefixes.
 func Load(getenv func(string) string) (*Config, error) {
 	l := &loader{getenv: getenv, bad: map[string]bool{}}
 	c := &Config{}
@@ -205,22 +217,26 @@ func Load(getenv func(string) string) (*Config, error) {
 	c.ACMECacheDir = l.str("RELAY_ACME_CACHE_DIR", defaultStateDir+"/acme")
 	c.ACMEDirectoryURL = l.httpsURL("RELAY_ACME_DIRECTORY_URL", defaultACMEDirectoryURL)
 	c.UnsafePlaintext = l.boolean("RELAY_UNSAFE_PLAINTEXT")
+	c.UnsafePublicListener = l.boolean("RELAY_UNSAFE_PUBLIC_LISTENER")
 	l.checkTLS(c)
 
 	c.Auth = l.authModes("RELAY_AUTH")
 	c.AllowUnauthenticated = l.boolean("RELAY_ALLOW_UNAUTHENTICATED")
 	l.checkAuth(c)
+	l.checkListener(c)
+	l.checkPlaintextAuth(c)
 	c.StaticTokens = l.staticTokens(c.HasAuth(AuthStatic))
 
-	c.KeyDir = l.str("RELAY_KEY_DIR", defaultStateDir+"/keys")
+	c.KeyDir = KeyDirFromEnv(l.getenv)
 	c.KeyRotation = l.duration("RELAY_KEY_ROTATION", 720*time.Hour, MinKeyRotation)
 	c.KeyMirror = l.httpsURL("RELAY_KEY_MIRROR", "")
 	c.SpentMax = l.integer("RELAY_SPENT_MAX", 50_000_000, 1, maxInt)
 	c.PoWBits = l.integer("RELAY_POW_BITS", 22, 0, maxPoWBits)
 	c.IssuancePerDay = l.integer("RELAY_ISSUANCE_PER_DAY", 5000, 0, maxInt)
 	c.BatchMax = l.integer("RELAY_BATCH_MAX", 100, 1, maxBatchMax)
+	l.checkIssuance(c)
 
-	c.MaxTunnelBytes = int64(l.integer("RELAY_MAX_TUNNEL_BYTES", 16<<20, 1, maxInt))
+	c.MaxTunnelBytes = l.integer64("RELAY_MAX_TUNNEL_BYTES", 16<<20, 1, math.MaxInt64)
 	c.TunnelLifetime = l.duration("RELAY_TUNNEL_LIFETIME", 60*time.Second, minDuration)
 	c.IdleTimeout = l.duration("RELAY_IDLE_TIMEOUT", 15*time.Second, minDuration)
 	c.HeaderTimeout = l.duration("RELAY_HEADER_TIMEOUT", 10*time.Second, minDuration)
@@ -231,7 +247,7 @@ func Load(getenv func(string) string) (*Config, error) {
 
 	c.SelfAddrs = l.prefixes("RELAY_SELF_ADDRS")
 	c.DenyCIDRs = l.prefixes("RELAY_DENY_CIDRS")
-	c.AllowCIDRs = l.prefixes("RELAY_ALLOW_CIDRS")
+	c.AllowCIDRs = l.allowPrefixes("RELAY_ALLOW_CIDRS")
 	if len(c.AllowCIDRs) > 0 {
 		l.warn("RELAY_ALLOW_CIDRS lets tunnels reach addresses the relay refuses by default. " +
 			"Use it only for tests.")
@@ -239,6 +255,7 @@ func Load(getenv func(string) string) (*Config, error) {
 
 	c.MetricsAllowPublic = l.boolean("RELAY_METRICS_ALLOW_PUBLIC")
 	c.MetricsAddr = l.metricsAddr("RELAY_METRICS_ADDR", c.MetricsAllowPublic)
+	l.checkMetricsPort(c)
 
 	c.LogLevel = oneOf(l, "RELAY_LOG", LogOff, LogOff, LogError, LogInfo, LogDebug)
 	c.LogFormat = oneOf(l, "RELAY_LOG_FORMAT", LogText, LogText, LogJSON)
@@ -251,21 +268,37 @@ func Load(getenv func(string) string) (*Config, error) {
 	return c, nil
 }
 
-// LoadEnviron is Load for a full environment, such as os.Environ(). It also adds a warning
+// LoadEnviron is Load for a full environment, such as os.Environ(). It also gives a warning
 // for every RELAY_ variable the relay does not know.
-func LoadEnviron(environ []string) (*Config, error) {
+//
+// Print the returned warnings to standard error whether or not there is an error. With a
+// Config they are its Warnings. With an error they are the warnings about unknown variables
+// only: a misspelled name is often the reason a required setting is missing, and the other
+// warnings may not hold for a configuration that was not read whole.
+func LoadEnviron(environ []string) (c *Config, warnings []string, err error) {
 	env := make(map[string]string, len(environ))
 	for _, kv := range environ {
 		if name, value, ok := strings.Cut(kv, "="); ok {
 			env[name] = value
 		}
 	}
-	c, err := Load(func(name string) string { return env[name] })
+	unknown := UnknownVars(environ)
+	c, err = Load(func(name string) string { return env[name] })
 	if err != nil {
-		return nil, err
+		return nil, unknown, err
 	}
-	c.Warnings = append(c.Warnings, UnknownVars(environ)...)
-	return c, nil
+	c.Warnings = append(c.Warnings, unknown...)
+	return c, c.Warnings, nil
+}
+
+// KeyDirFromEnv returns the directory of the issuer keys: RELAY_KEY_DIR, or its default. It
+// reads no other variable and cannot fail. `otus-relay keys mirror` uses it instead of Load, so
+// the command works in a shell that has none of the relay's other settings.
+func KeyDirFromEnv(getenv func(string) string) string {
+	if v := strings.TrimSpace(getenv("RELAY_KEY_DIR")); v != "" {
+		return v
+	}
+	return defaultKeyDir
 }
 
 const (
@@ -323,24 +356,33 @@ func (l *loader) boolean(name string) bool {
 }
 
 func (l *loader) integer(name string, def, lo, hi int) int {
+	// The result lies between lo and hi, so it fits an int.
+	return int(l.integer64(name, int64(def), int64(lo), int64(hi)))
+}
+
+// integer64 reads a whole number from lo to hi. A hi of maxInt or more means "no upper limit"
+// in the messages.
+func (l *loader) integer64(name string, def, lo, hi int64) int64 {
 	v := l.get(name)
 	if v == "" {
 		return def
 	}
-	n, err := strconv.Atoi(v)
+	n, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		l.fail(name, "%s is not a whole number", echo(v))
 		return def
 	}
-	if n < lo || n > hi {
-		if hi == maxInt {
-			l.fail(name, "%d is too small (the smallest value is %d)", n, lo)
-		} else {
-			l.fail(name, "%d is out of range (%d to %d)", n, lo, hi)
-		}
-		return def
+	switch {
+	case n >= lo && n <= hi:
+		return n
+	case hi < int64(maxInt):
+		l.fail(name, "%d is out of range (%d to %d)", n, lo, hi)
+	case n < lo:
+		l.fail(name, "%d is too small (the smallest value is %d)", n, lo)
+	default: // only where int has 32 bits
+		l.fail(name, "%d is too large (the largest value is %d)", n, hi)
 	}
-	return n
+	return def
 }
 
 func (l *loader) duration(name string, def, lo time.Duration) time.Duration {
@@ -354,7 +396,7 @@ func (l *loader) duration(name string, def, lo time.Duration) time.Duration {
 		return def
 	}
 	if d < lo {
-		if lo == minDuration {
+		if d <= 0 && lo == minDuration {
 			l.fail(name, "%s must be greater than zero", echo(v))
 		} else {
 			l.fail(name, "%s is too short (the shortest value is %s)", echo(v), lo)
@@ -398,19 +440,23 @@ func (l *loader) list(name string) []string {
 	return parts
 }
 
-func splitHostPort(v string) (host string, port int, err error) {
+func splitHostPort(v string) (host string, port uint16, err error) {
 	host, p, err := net.SplitHostPort(v)
 	if err != nil {
 		return "", 0, errors.New("is not host:port")
 	}
-	port, err = strconv.Atoi(p)
-	if err != nil || port < 0 || port > 65535 {
+	// ParseUint takes digits only: no sign, no space.
+	n, err := strconv.ParseUint(p, 10, 16)
+	if err != nil {
 		return "", 0, errors.New("has a port that is not a number from 0 to 65535")
 	}
-	if strings.ContainsAny(host, " \t/") {
-		return "", 0, errors.New("has a host that is not an address or a name")
+	for _, r := range host {
+		// Spaces, line breaks and other control characters, and the slash of a URL.
+		if r <= ' ' || r == 0x7f || r == '/' {
+			return "", 0, errors.New("has a host that is not an address or a name")
+		}
 	}
-	return host, port, nil
+	return host, uint16(n), nil
 }
 
 func (l *loader) listenAddr(name, def string) string {
@@ -459,18 +505,23 @@ func isLoopbackHost(host string) bool {
 
 // dnsName reads a DNS host name: lower case, no trailing dot, letters, digits and hyphens.
 func (l *loader) dnsName(name string) string {
-	v := strings.ToLower(strings.TrimSuffix(l.get(name), "."))
-	if v == "" {
+	raw := l.get(name)
+	if raw == "" {
 		return ""
 	}
+	// Only an empty value is unset. A lone "." is a wrong name, not a missing one.
+	v := strings.ToLower(strings.TrimSuffix(raw, "."))
 	if msg := checkDNSName(v); msg != "" {
-		l.fail(name, "%s %s (use a name such as relay.example.com)", echo(v), msg)
+		l.fail(name, "%s %s (use a name such as relay.example.com)", echo(raw), msg)
 		return ""
 	}
 	return v
 }
 
 func checkDNSName(v string) string {
+	if v == "" {
+		return "is not a DNS name"
+	}
 	if _, err := netip.ParseAddr(v); err == nil {
 		return "is an IP address, not a DNS name"
 	}
@@ -507,6 +558,9 @@ func (l *loader) email(name string) string {
 	return v
 }
 
+// httpsURL reads an https:// URL. Its messages never repeat the value: a URL can hold a
+// password or a token in its user part, its path or its query, and a value that does not parse
+// can hold one anywhere.
 func (l *loader) httpsURL(name, def string) string {
 	v := l.get(name)
 	if v == "" {
@@ -515,13 +569,13 @@ func (l *loader) httpsURL(name, def string) string {
 	u, err := url.Parse(v)
 	switch {
 	case err != nil:
-		l.fail(name, "%s is not a URL", echo(v))
-	case u.Scheme != "https":
-		l.fail(name, "%s must be an https:// URL", echo(v))
-	case u.Hostname() == "":
-		l.fail(name, "%s has no host", echo(v))
+		l.fail(name, "the value is not a URL")
 	case u.User != nil:
 		l.fail(name, "the URL must not hold a user name or password")
+	case u.Scheme != "https":
+		l.fail(name, "the value must be an https:// URL")
+	case u.Hostname() == "":
+		l.fail(name, "the URL has no host")
 	default:
 		return v
 	}
@@ -556,6 +610,76 @@ func (l *loader) checkTLS(c *Config) {
 	if c.UnsafePlaintext {
 		l.warn("RELAY_UNSAFE_PLAINTEXT is on. The relay listens without TLS, so tokens and " +
 			"destination names cross the network in the clear. Use it only for tests.")
+	}
+}
+
+// checkListener keeps the two test-only modes, plain HTTP and no authentication, on a loopback
+// listener. A warning is not enough for them: on a public address the first is a relay that
+// shows tokens and destinations to the network, and the second is an open proxy.
+// RELAY_UNSAFE_PUBLIC_LISTENER overrides the rule for test networks.
+func (l *loader) checkListener(c *Config) {
+	var modes []string
+	if c.UnsafePlaintext && !l.bad["RELAY_UNSAFE_PLAINTEXT"] {
+		modes = append(modes, "RELAY_UNSAFE_PLAINTEXT")
+	}
+	if c.HasAuth(AuthNone) && !l.bad["RELAY_AUTH"] {
+		modes = append(modes, "RELAY_AUTH=none")
+	}
+	if l.bad["RELAY_LISTEN_ADDR"] || l.bad["RELAY_UNSAFE_PUBLIC_LISTENER"] {
+		return
+	}
+	host, _, _ := splitHostPort(c.ListenAddr) // listenAddr checked it
+	needed := len(modes) > 0 && !isLoopbackHost(host)
+	switch {
+	case needed && !c.UnsafePublicListener:
+		l.fail("RELAY_LISTEN_ADDR", "%s is not a loopback address, as needed with %s. Use a "+
+			"value such as 127.0.0.1:8080. If the listener cannot be reached from outside, as "+
+			"in a test network, set RELAY_UNSAFE_PUBLIC_LISTENER=true",
+			echo(c.ListenAddr), strings.Join(modes, " and "))
+	case needed:
+		l.warn("RELAY_UNSAFE_PUBLIC_LISTENER is on: " + strings.Join(modes, " and ") +
+			" on a listener that is not loopback. Everyone who can reach it can use the relay " +
+			"or read its traffic. Never do this on the internet.")
+	case c.UnsafePublicListener:
+		l.warn("RELAY_UNSAFE_PUBLIC_LISTENER is on but has no effect: it only matters with " +
+			"RELAY_UNSAFE_PLAINTEXT or RELAY_AUTH=none on a listener that is not loopback.")
+	}
+}
+
+// checkPlaintextAuth refuses static tokens over plain HTTP, on any listener: a bearer secret
+// sent in the clear is no secret, and nothing in a test needs it.
+func (l *loader) checkPlaintextAuth(c *Config) {
+	if c.UnsafePlaintext && c.HasAuth(AuthStatic) && !l.bad["RELAY_UNSAFE_PLAINTEXT"] {
+		l.fail("RELAY_UNSAFE_PLAINTEXT", "cannot be used together with RELAY_AUTH=static: "+
+			"the secrets would cross the network in the clear. Test static tokens with "+
+			"certificate files, or test plain HTTP with RELAY_AUTH=none")
+	}
+}
+
+// checkIssuance warns when tokens cost nothing and are not counted.
+func (l *loader) checkIssuance(c *Config) {
+	if !c.HasAuth(AuthPrivacyPass) || l.bad["RELAY_POW_BITS"] || l.bad["RELAY_ISSUANCE_PER_DAY"] {
+		return
+	}
+	if c.PoWBits == 0 && c.IssuancePerDay == 0 {
+		l.warn("RELAY_POW_BITS=0 and RELAY_ISSUANCE_PER_DAY=0: tokens are free and without " +
+			"limit, so anyone who can reach the relay can use it as much as they like. Keep " +
+			"at least one of the two unless only people you trust can reach the relay.")
+	}
+}
+
+// checkMetricsPort refuses a metrics listener on the port of the main listener. The two
+// cannot share a socket, and a metrics address that took the port would leave the relay
+// without its listener.
+func (l *loader) checkMetricsPort(c *Config) {
+	if c.MetricsAddr == "" || l.bad["RELAY_LISTEN_ADDR"] || l.bad["RELAY_METRICS_ADDR"] {
+		return
+	}
+	_, listen, _ := splitHostPort(c.ListenAddr)
+	_, metrics, _ := splitHostPort(c.MetricsAddr)
+	if listen == metrics {
+		l.fail("RELAY_METRICS_ADDR", "%s uses the port of RELAY_LISTEN_ADDR. Give the "+
+			"metrics listener its own port, such as 127.0.0.1:9090", echo(c.MetricsAddr))
 	}
 }
 
@@ -617,6 +741,37 @@ func (l *loader) prefixes(name string) []netip.Prefix {
 		}
 		if !slices.Contains(out, pfx) {
 			out = append(out, pfx)
+		}
+	}
+	return out
+}
+
+// testRanges are the loopback and private ranges RELAY_ALLOW_CIDRS may open. Link-local is
+// left out: it holds the cloud metadata services, which the relay never opens.
+var testRanges = []netip.Prefix{
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("::1/128"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fc00::/7"),
+}
+
+// allowPrefixes reads RELAY_ALLOW_CIDRS. The list is for reaching a fake image host in a test
+// network, so every entry must lie inside one of testRanges. Public addresses are allowed
+// anyway, and an entry such as 0.0.0.0/0 would switch the destination rules off.
+func (l *loader) allowPrefixes(name string) []netip.Prefix {
+	out := l.prefixes(name)
+	for _, p := range out {
+		inside := slices.ContainsFunc(testRanges, func(r netip.Prefix) bool {
+			return p.Bits() >= r.Bits() && r.Contains(p.Addr())
+		})
+		if !inside {
+			l.fail(name, "%s is not inside a loopback or private range. The list is for test "+
+				"networks: 127.0.0.0/8, ::1, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, "+
+				"100.64.0.0/10 or fc00::/7. Public addresses are allowed without it", echo(p.String()))
+			return nil
 		}
 	}
 	return out

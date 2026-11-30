@@ -98,22 +98,24 @@ type tokenLine struct {
 }
 
 // readTokensFile reads one token per line. Blank lines and lines that start with # are
-// skipped. Its errors hold the path and the reason, never file content.
+// skipped. Its errors hold the reason and never the path or file content: an operator who
+// pastes a token into RELAY_STATIC_TOKENS_FILE by mistake must not find it in the journal.
 func readTokensFile(path string) ([]tokenLine, error) {
 	f, err := os.Open(path) //nolint:gosec // The operator chooses the path.
 	if err != nil {
 		var pe *fs.PathError
 		if errors.As(err, &pe) {
-			return nil, errors.New("cannot open " + echo(path) + ": " + pe.Err.Error())
+			// pe.Err is the bare system error, such as "no such file or directory".
+			return nil, errors.New("cannot open the file this variable names: " + pe.Err.Error())
 		}
-		return nil, errors.New("cannot open " + echo(path))
+		return nil, errors.New("cannot open the file this variable names")
 	}
 	defer func() { _ = f.Close() }()
 
 	// One byte over the limit tells a file of exactly the limit from a longer one.
 	data, err := io.ReadAll(io.LimitReader(f, maxTokensFileSize+1))
 	if err != nil {
-		return nil, errors.New("cannot read " + echo(path))
+		return nil, errors.New("cannot read the file this variable names")
 	}
 	if len(data) > maxTokensFileSize {
 		return nil, errors.New("the file is larger than 1 MiB")
