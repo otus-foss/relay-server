@@ -6,7 +6,7 @@ FUZZTIME ?= 10s
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: check build fmt fmt-check tidy-check vet lint vuln test fuzz actionlint cover release-check
+.PHONY: check build fmt fmt-check tidy-check vet lint vuln test e2e fuzz actionlint cover release-check
 
 check: fmt-check tidy-check vet build lint test fuzz vuln actionlint
 
@@ -39,6 +39,11 @@ vuln:
 test:
 	$(GO) test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
 	@$(GO) tool cover -func=coverage.out | tail -n 1
+
+# End-to-end tests: the relay in the test process with a fake image host, and the built binary
+# (skipped with -short). `make test` runs them too; this runs only them, without caching.
+e2e:
+	$(GO) test -race -count=1 ./e2e/...
 
 cover: test
 	$(GO) tool cover -html=coverage.out -o coverage.html
