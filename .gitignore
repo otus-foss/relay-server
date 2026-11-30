@@ -3,4 +3,3 @@
 /coverage.out
 /coverage.html
 *.test
-/testdata/fuzz-cache/

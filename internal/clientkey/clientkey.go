@@ -42,13 +42,19 @@ func prefix(addr netip.Addr) netip.Prefix {
 }
 
 // String hides the secret from fmt.
-func (k *Keyer) String() string { return "clientkey.Keyer" }
+func (Keyer) String() string { return "clientkey.Keyer" }
+
+// GoString hides the secret from fmt's %#v.
+func (Keyer) GoString() string { return "clientkey.Keyer{}" }
 
 // Key returns the key for addr. addr must be valid: callers get it from AddrOf and refuse the
 // connection when AddrOf reports none, so unidentified clients never share one bucket.
 func (k *Keyer) Key(addr netip.Addr) Key {
 	if !addr.IsValid() {
 		panic("clientkey: invalid address")
+	}
+	if k.secret == [32]byte{} {
+		panic("clientkey: Keyer not made with New")
 	}
 	p := prefix(addr)
 	b := p.Addr().As16()

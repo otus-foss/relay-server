@@ -6,9 +6,9 @@ FUZZTIME ?= 10s
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: check build fmt fmt-check vet lint vuln test fuzz actionlint cover
+.PHONY: check build fmt fmt-check tidy-check vet lint vuln test fuzz actionlint cover
 
-check: fmt-check vet lint test fuzz vuln actionlint
+check: fmt-check tidy-check vet build lint test fuzz vuln actionlint
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags '$(LDFLAGS)' -o bin/ ./cmd/...
@@ -18,8 +18,14 @@ fmt:
 	goimports -local github.com/otus-foss/relay-server -w .
 
 fmt-check:
-	@out="$$(gofmt -s -l . ; goimports -local github.com/otus-foss/relay-server -l .)"; \
-	if [ -n "$$out" ]; then echo "Not formatted, run make fmt:"; echo "$$out" | sort -u; exit 1; fi
+	@set -e; \
+	a="$$(gofmt -s -l .)"; \
+	b="$$(goimports -local github.com/otus-foss/relay-server -l .)"; \
+	out="$$(printf '%s\n%s\n' "$$a" "$$b" | sed '/^$$/d' | sort -u)"; \
+	if [ -n "$$out" ]; then echo "Not formatted, run make fmt:"; echo "$$out"; exit 1; fi
+
+tidy-check:
+	$(GO) mod tidy -diff
 
 vet:
 	$(GO) vet ./...

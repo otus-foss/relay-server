@@ -4,10 +4,12 @@
 package metrics
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
@@ -48,10 +50,16 @@ func (r *Registry) Counter(name, help string) *Counter {
 }
 
 // CounterWith returns the counter name{label="value"}. label and value must be constants from
-// code, never request data.
+// code, never request data. An empty label means an unlabelled counter and needs an empty value.
 func (r *Registry) CounterWith(name, help, label, value string) *Counter {
+	if label == "" && value != "" {
+		panic("metrics: " + name + " has a value but no label")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.families == nil {
+		r.families = map[string]*family{}
+	}
 	f, ok := r.families[name]
 	if !ok {
 		f = &family{help: help, label: label, series: map[string]*Counter{}}
@@ -68,23 +76,24 @@ func (r *Registry) CounterWith(name, help, label, value string) *Counter {
 	return c
 }
 
-// WriteTo writes every counter in the Prometheus text format.
+var (
+	helpEscaper  = strings.NewReplacer(`\`, `\\`, "\n", `\n`)
+	valueEscaper = strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
+)
+
+// WriteTo writes every counter in the Prometheus text format. It formats under the lock and
+// writes after releasing it, so a slow reader never blocks the relay.
 func (r *Registry) WriteTo(w io.Writer) (int64, error) {
+	var buf bytes.Buffer
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	names := make([]string, 0, len(r.families))
 	for n := range r.families {
 		names = append(names, n)
 	}
 	sort.Strings(names)
-	var total int64
 	for _, n := range names {
 		f := r.families[n]
-		k, err := fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", n, f.help, n)
-		total += int64(k)
-		if err != nil {
-			return total, err
-		}
+		fmt.Fprintf(&buf, "# HELP %s %s\n# TYPE %s counter\n", n, helpEscaper.Replace(f.help), n)
 		values := make([]string, 0, len(f.series))
 		for v := range f.series {
 			values = append(values, v)
@@ -92,17 +101,14 @@ func (r *Registry) WriteTo(w io.Writer) (int64, error) {
 		sort.Strings(values)
 		for _, v := range values {
 			if f.label == "" {
-				k, err = fmt.Fprintf(w, "%s %d\n", n, f.series[v].Value())
+				fmt.Fprintf(&buf, "%s %d\n", n, f.series[v].Value())
 			} else {
-				k, err = fmt.Fprintf(w, "%s{%s=%q} %d\n", n, f.label, v, f.series[v].Value())
-			}
-			total += int64(k)
-			if err != nil {
-				return total, err
+				fmt.Fprintf(&buf, "%s{%s=\"%s\"} %d\n", n, f.label, valueEscaper.Replace(v), f.series[v].Value())
 			}
 		}
 	}
-	return total, nil
+	r.mu.Unlock()
+	return buf.WriteTo(w)
 }
 
 // Handler serves the registry.

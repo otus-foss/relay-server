@@ -1,8 +1,10 @@
 package metrics
 
 import (
+	"io"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -39,4 +41,46 @@ func TestLabelMismatchPanics(t *testing.T) {
 		}
 	}()
 	r.CounterWith("x_total", "X.", "reason", "a")
+}
+
+func TestEscapingAndZeroRegistry(t *testing.T) {
+	var r Registry
+	r.CounterWith("e_total", "Line\\one\ntwo.", "reason", "a\"b\\c\nd").Inc()
+	var sb strings.Builder
+	n, err := r.WriteTo(&sb)
+	if err != nil || int(n) != sb.Len() {
+		t.Fatalf("WriteTo = %d, %v (len %d)", n, err, sb.Len())
+	}
+	want := "# HELP e_total Line\\\\one\\ntwo.\n# TYPE e_total counter\ne_total{reason=\"a\\\"b\\\\c\\nd\"} 1\n"
+	if sb.String() != want {
+		t.Errorf("got %q, want %q", sb.String(), want)
+	}
+}
+
+func TestValueWithoutLabelPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("no panic")
+		}
+	}()
+	NewRegistry().CounterWith("x_total", "X.", "", "a")
+}
+
+func TestConcurrentUse(t *testing.T) {
+	r := NewRegistry()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				r.CounterWith("c_total", "C.", "reason", "x").Inc()
+				_, _ = r.WriteTo(io.Discard)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := r.CounterWith("c_total", "C.", "reason", "x").Value(); got != 1600 {
+		t.Errorf("count = %d", got)
+	}
 }

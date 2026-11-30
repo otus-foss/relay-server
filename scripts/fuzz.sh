@@ -1,15 +1,16 @@
 #!/bin/sh
-# Runs every Go fuzz target in the module for FUZZTIME (default 10s) each.
+# Runs every Go fuzz target in the module for FUZZTIME (default 10s) each. Targets come from
+# `go test -list`, so build tags and package boundaries are respected.
 set -eu
 GO="${GO:-go}"
 FUZZTIME="${FUZZTIME:-10s}"
 found=0
-for file in $(grep -rl --include='*_test.go' '^func Fuzz' . || true); do
-	dir=$(dirname "$file")
-	for target in $(sed -n 's/^func \(Fuzz[A-Za-z0-9_]*\)(.*/\1/p' "$file"); do
+for pkg in $("$GO" list ./...); do
+	list=$("$GO" test -list='^Fuzz' "$pkg")
+	for target in $(printf '%s\n' "$list" | sed -n '/^Fuzz[A-Z0-9_]/p'); do
 		found=1
-		echo "fuzz $dir $target"
-		"$GO" test -run='^$' -fuzz="^${target}\$" -fuzztime="$FUZZTIME" "$dir"
+		echo "fuzz $pkg $target"
+		"$GO" test -run='^$' -fuzz="^${target}\$" -fuzztime="$FUZZTIME" "$pkg"
 	done
 done
 [ "$found" = 1 ] || echo "no fuzz targets yet"

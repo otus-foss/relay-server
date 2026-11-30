@@ -55,6 +55,15 @@ func TestAddrOf(t *testing.T) {
 	if _, ok := AddrOf("nonsense"); ok {
 		t.Error("parsed nonsense")
 	}
+	if _, ok := AddrOf((*net.TCPAddr)(nil)); ok {
+		t.Error("parsed a nil TCPAddr")
+	}
+	if a, ok := AddrOf(&net.UDPAddr{IP: net.ParseIP("2001:db8::2"), Port: 1}); !ok || a.String() != "2001:db8::2" {
+		t.Errorf("udp: %v %v", a, ok)
+	}
+	if _, ok := AddrOf(nil); ok {
+		t.Error("parsed nil")
+	}
 	if _, ok := AddrOf(42); ok {
 		t.Error("parsed an int")
 	}
@@ -62,7 +71,7 @@ func TestAddrOf(t *testing.T) {
 
 func TestKeyerHidesSecret(t *testing.T) {
 	k := New()
-	if got := fmt.Sprintf("%v %+v %s", k, k, k); strings.Contains(got, "secret") || strings.Contains(got, "[") {
+	if got := fmt.Sprintf("%v %+v %s %#v %v %#v", k, k, k, k, *k, *k); strings.Contains(got, "secret") || strings.Contains(got, "[") {
 		t.Errorf("formatted keyer shows internals: %s", got)
 	}
 	defer func() {
@@ -71,4 +80,14 @@ func TestKeyerHidesSecret(t *testing.T) {
 		}
 	}()
 	k.Key(netip.Addr{})
+}
+
+func TestZeroKeyerPanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("zero Keyer did not panic")
+		}
+	}()
+	var k Keyer
+	k.Key(netip.MustParseAddr("192.0.2.1"))
 }
