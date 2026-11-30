@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -780,4 +781,45 @@ func FuzzLoad(f *testing.F) {
 			}
 		}
 	})
+}
+
+// TestDocsMatchVars keeps the docs and the deployment examples in step with Vars: the
+// configuration page describes every variable, and no file names a variable the relay does
+// not read.
+func TestDocsMatchVars(t *testing.T) {
+	root := filepath.Join("..", "..")
+	read := func(rel string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	reference := read("docs/configuration.md")
+	for _, v := range Vars {
+		if !strings.Contains(reference, "| `"+v+"` |") {
+			t.Errorf("docs/configuration.md has no table row for %s", v)
+		}
+	}
+
+	files := []string{"README.md", "docker-compose.yml", "deploy/env.example", "deploy/otus-relay.service"}
+	docs, err := filepath.Glob(filepath.Join(root, "docs", "*.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range docs {
+		files = append(files, filepath.Join("docs", filepath.Base(d)))
+	}
+	// Names the docs use on purpose although the relay does not read them.
+	examples := []string{"RELAY_AUTHH", "RELAY_SERVICE_HOST"}
+	name := regexp.MustCompile(`\bRELAY_[A-Z0-9_]+`)
+	for _, f := range files {
+		for _, v := range name.FindAllString(read(f), -1) {
+			if !slices.Contains(Vars, v) && !slices.Contains(examples, v) {
+				t.Errorf("%s names %s, which is not a setting of the relay", f, v)
+			}
+		}
+	}
 }
