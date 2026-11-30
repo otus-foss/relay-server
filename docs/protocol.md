@@ -208,8 +208,15 @@ defences:
     The app reads only `token-keys` from it. The mirror may list a key before the directory
     does: the relay makes the next key a full rotation period before it issues, and puts it in
     the directory only 2 days ahead.
-  - The app refuses a mirror listing more than 3 keys, and keeps using only keys it has already
-    confirmed while the mirror cannot be fetched.
+  - The app refuses a mirror listing more than 3 keys.
+  - With a mirror, the app takes the issuing key from the mirror, not from the directory: the
+    entry with the newest `not-before` that has passed. The directory must list that key with the
+    same `not-before`, or the app stops using the relay and says so. Around a rotation the clocks
+    may disagree for a moment; if issuance answers `422` for that key, the app retries later.
+  - A key counts as confirmed for 24 hours after a mirror fetch that listed it. While the mirror
+    cannot be fetched, the app uses only keys confirmed in the last 24 hours, and after that stops
+    using the relay until a fetch succeeds. A key missing from a successful fetch is dropped.
+    Before the first successful fetch, the app does not use the relay.
 
 ## Other endpoints
 
