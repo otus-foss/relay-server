@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -143,7 +144,11 @@ func TestDialRefusedAndFallback(t *testing.T) {
 	}
 
 	// The first address refuses, the second accepts: 127.0.0.2 has no listener on port, but
-	// 127.0.0.1 does.
+	// 127.0.0.1 does. Only Linux routes all of 127.0.0.0/8 to loopback by default; elsewhere
+	// 127.0.0.2 may not refuse at once, and the attempt would take the dial timeout.
+	if runtime.GOOS != "linux" {
+		t.Skip("fallback needs 127.0.0.2 on loopback, which only Linux has by default")
+	}
 	r := &fakeResolver{addrs: map[string][]string{"two.test.": {"127.0.0.2", "127.0.0.1", "127.0.0.3"}}}
 	d = &Dialer{Policy: loopbackAllowed, Resolver: r, Port: port, MaxAddrs: 2}
 	c, err := d.Dial(context.Background(), "two.test")
