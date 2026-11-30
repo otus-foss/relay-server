@@ -1,0 +1,81 @@
+# Release builds, run by .github/workflows/release.yml on v* tags.
+# Check locally with `make release-check`.
+version: 2
+
+project_name: otus-relay
+
+builds:
+  - id: otus-relay
+    main: ./cmd/otus-relay
+    binary: otus-relay
+    env: &env
+      - CGO_ENABLED=0
+    flags: &flags
+      - -trimpath
+    ldflags: &ldflags
+      - -s -w -X main.version={{ .Tag }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: &goos
+      - linux
+      - darwin
+      - freebsd
+    goarch: &goarch
+      - amd64
+      - arm64
+  # The reference client, for testing a relay from a shell.
+  - id: relay-client
+    main: ./cmd/relay-client
+    binary: relay-client
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: *goos
+    goarch: *goarch
+
+archives:
+  - id: otus-relay
+    ids:
+      - otus-relay
+      - relay-client
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - docs/*.md
+      - deploy/*
+
+checksum:
+  name_template: checksums.txt
+
+# One SPDX SBOM per archive, made with syft.
+sboms:
+  - artifacts: archive
+
+# Keyless signature of checksums.txt. The bundle holds the signature, the signing certificate
+# and the transparency log entry. docs/self-hosting.md shows how to verify it.
+signs:
+  - cmd: cosign
+    artifacts: checksum
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - --yes
+      - --bundle=${signature}
+      - ${artifact}
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs"
+      - "^test"
+      - "^ci"
+      - "^chore"
+
+release:
+  prerelease: auto
+  footer: |
+    Verify a download: see [Verify what you run](https://github.com/otus-foss/relay-server/blob/{{ .Tag }}/docs/self-hosting.md#verify-what-you-run).

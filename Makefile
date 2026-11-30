@@ -1,12 +1,12 @@
-# Run `make check` before handing work back. It runs every check CI runs except the Docker build
-# and image scan.
+# Run `make check` before handing work back. It runs every check CI runs except the Docker build,
+# the image scan and the release snapshot (`make release-check`, which needs goreleaser).
 
 GO ?= go
 FUZZTIME ?= 10s
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: check build fmt fmt-check tidy-check vet lint vuln test fuzz actionlint cover
+.PHONY: check build fmt fmt-check tidy-check vet lint vuln test fuzz actionlint cover release-check
 
 check: fmt-check tidy-check vet build lint test fuzz vuln actionlint
 
@@ -49,3 +49,9 @@ fuzz:
 
 actionlint:
 	actionlint -color
+
+# Checks the GoReleaser config and builds every release target into dist/, without signing or
+# publishing. SBOMs are made only when syft is installed.
+release-check:
+	goreleaser check
+	goreleaser release --snapshot --clean --skip=sign$$(command -v syft >/dev/null || echo ,sbom)
