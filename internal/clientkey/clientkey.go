@@ -29,9 +29,10 @@ func New() *Keyer {
 	return k
 }
 
-// Prefix returns the network a client is counted as: the IPv4 address (after unmapping
-// IPv4-mapped IPv6) or the IPv6 /56.
-func Prefix(addr netip.Addr) netip.Prefix {
+// prefix returns the network a client is counted as: the IPv4 address (after unmapping
+// IPv4-mapped IPv6) or the IPv6 /56. Clients reaching the relay through NAT64 share one /56;
+// running the relay behind NAT64 is not supported.
+func prefix(addr netip.Addr) netip.Prefix {
 	addr = addr.Unmap().WithZone("")
 	if addr.Is4() {
 		return netip.PrefixFrom(addr, 32)
@@ -40,9 +41,16 @@ func Prefix(addr netip.Addr) netip.Prefix {
 	return p
 }
 
-// Key returns the key for addr.
+// String hides the secret from fmt.
+func (k *Keyer) String() string { return "clientkey.Keyer" }
+
+// Key returns the key for addr. addr must be valid: callers get it from AddrOf and refuse the
+// connection when AddrOf reports none, so unidentified clients never share one bucket.
 func (k *Keyer) Key(addr netip.Addr) Key {
-	p := Prefix(addr)
+	if !addr.IsValid() {
+		panic("clientkey: invalid address")
+	}
+	p := prefix(addr)
 	b := p.Addr().As16()
 	mac := hmac.New(sha256.New, k.secret[:])
 	mac.Write(b[:])

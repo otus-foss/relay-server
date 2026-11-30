@@ -1,8 +1,10 @@
 package clientkey
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 )
 
@@ -15,8 +17,8 @@ func TestPrefix(t *testing.T) {
 		"fe80::1%eth0":                "fe80::/56",
 	}
 	for in, want := range cases {
-		if got := Prefix(netip.MustParseAddr(in)).String(); got != want {
-			t.Errorf("Prefix(%s) = %s, want %s", in, got, want)
+		if got := prefix(netip.MustParseAddr(in)).String(); got != want {
+			t.Errorf("prefix(%s) = %s, want %s", in, got, want)
 		}
 	}
 }
@@ -56,4 +58,17 @@ func TestAddrOf(t *testing.T) {
 	if _, ok := AddrOf(42); ok {
 		t.Error("parsed an int")
 	}
+}
+
+func TestKeyerHidesSecret(t *testing.T) {
+	k := New()
+	if got := fmt.Sprintf("%v %+v %s", k, k, k); strings.Contains(got, "secret") || strings.Contains(got, "[") {
+		t.Errorf("formatted keyer shows internals: %s", got)
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("invalid address did not panic")
+		}
+	}()
+	k.Key(netip.Addr{})
 }
