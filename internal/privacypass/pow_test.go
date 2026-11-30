@@ -140,6 +140,21 @@ func TestSolvePoWCancel(t *testing.T) {
 	if _, err := SolvePoW(ctx, make([]byte, PoWChallengeSize), 256, 0); err == nil {
 		t.Fatal("not cancelled")
 	}
+	// The first check is at the start, wherever that is, not at the next multiple of 65536.
+	if _, err := SolvePoW(ctx, make([]byte, PoWChallengeSize), 1, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("not cancelled at an unaligned start: %v", err)
+	}
+	// More bits than the hash has would never finish.
+	for _, b := range []int{-1, 257} {
+		if _, err := SolvePoW(context.Background(), make([]byte, PoWChallengeSize), b, 0); err == nil {
+			t.Fatalf("bits %d accepted", b)
+		}
+	}
+	// Solving wraps around the top of the solution space.
+	sol, err := SolvePoW(context.Background(), make([]byte, PoWChallengeSize), 4, ^uint64(0)-2)
+	if err != nil || LeadingZeroBits(PoWHash(make([]byte, PoWChallengeSize), sol)) < 4 {
+		t.Fatalf("wrap: %v", err)
+	}
 }
 
 func FuzzPoWHeader(f *testing.F) {
@@ -212,5 +227,37 @@ func TestLimiter(t *testing.T) {
 	l.prune(now.Add(100 * time.Hour))
 	if len(l.m) != 0 {
 		t.Fatal("prune")
+	}
+	// A request over the whole limit is refused without taking a table entry.
+	if ok, retry, err := l.take(k1, 11, now); ok || err != nil || retry != 24*time.Hour || len(l.m) != 0 {
+		t.Fatal("over the whole limit")
+	}
+}
+
+// Near and before the Unix epoch the window reaches negative hours; the buckets must stay in
+// range.
+func TestLimiterNearEpoch(t *testing.T) {
+	l := newLimiter(10, 4)
+	for _, at := range []time.Time{time.Unix(0, 0), time.Unix(5*3600+1, 0), time.Unix(-1, 0), time.Unix(-30*3600-7, 0)} {
+		k := clientkey.Key{byte(at.Unix())}
+		for range 2 {
+			if ok, _, err := l.take(k, 5, at); !ok || err != nil {
+				t.Fatalf("at %d: %v", at.Unix(), err)
+			}
+		}
+		if ok, retry, _ := l.take(k, 1, at); ok || retry <= 0 || retry > 24*time.Hour {
+			t.Fatalf("at %d: over limit %v %v", at.Unix(), ok, retry)
+		}
+		if ok, _ := l.check(k, 1, at.Add(25*time.Hour)); !ok {
+			t.Fatalf("at %d: a day later", at.Unix())
+		}
+	}
+	if hourOf(time.Unix(-1, 0)) != -1 || hourOf(time.Unix(-3600, 0)) != -1 || hourOf(time.Unix(3599, 0)) != 0 {
+		t.Fatal("hourOf")
+	}
+	for _, h := range []int64{-25, -24, -1, 0, 23, 24} {
+		if b := bucket(h); b < 0 || b >= 24 {
+			t.Fatalf("bucket(%d) = %d", h, b)
+		}
 	}
 }

@@ -176,13 +176,17 @@ func LeadingZeroBits(b []byte) int {
 }
 
 // SolvePoW finds a solution for a raw challenge with the given difficulty, trying solutions from
-// start upward. It checks ctx every 65536 attempts.
+// start upward (wrapping around). It checks ctx before the first attempt and every 65536 attempts
+// after it. bitCount must be between 0 and 256.
 func SolvePoW(ctx context.Context, challenge []byte, bitCount int, start uint64) ([]byte, error) {
+	if bitCount < 0 || bitCount > 8*sha256.Size {
+		return nil, errors.New("privacypass: proof-of-work bits out of range")
+	}
 	buf := make([]byte, len(challenge)+PoWSolutionSize)
 	copy(buf, challenge)
 	sol := buf[len(challenge):]
 	for i := start; ; i++ {
-		if i&0xffff == 0 {
+		if (i-start)&0xffff == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
