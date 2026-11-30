@@ -1,0 +1,443 @@
+// Package app wires the relay together from its configuration: the destination policy and
+// dialer, the authenticators, the Privacy Pass issuer, TLS, the proxy front end and the metrics
+// listener. cmd/otus-relay is a thin wrapper around Main.
+//
+// Privacy: nothing here logs a client address, a destination host or a credential. Log messages
+// are fixed strings; errors that reach the log come from startup (files, keys, listeners), never
+// from a request.
+package app
+
+import (
+	"context"
+	"crypto/rsa"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"golang.org/x/crypto/acme"
+	"golang.org/x/crypto/acme/autocert"
+
+	"github.com/otus-foss/relay-server/internal/auth"
+	"github.com/otus-foss/relay-server/internal/config"
+	"github.com/otus-foss/relay-server/internal/metrics"
+	"github.com/otus-foss/relay-server/internal/netguard"
+	"github.com/otus-foss/relay-server/internal/privacypass"
+	"github.com/otus-foss/relay-server/internal/proxy"
+)
+
+const (
+	// HealthPath answers 200 while the relay accepts tunnels and 503 while it shuts down.
+	HealthPath = "/healthz"
+	// MetricsPath is the only path of the metrics listener.
+	MetricsPath = "/metrics"
+
+	// hostAddrsEvery is how often the host's own interface addresses are read again.
+	hostAddrsEvery = time.Minute
+	// metricsShutdownTimeout bounds the metrics listener's shutdown. Scrapes are short.
+	metricsShutdownTimeout = 5 * time.Second
+)
+
+// Addrs are the addresses the relay listens on, passed to Options.Ready.
+type Addrs struct {
+	// Main is the address of the main listener (TLS, or plain HTTP with RELAY_UNSAFE_PLAINTEXT).
+	Main net.Addr
+	// Metrics is the address of the metrics listener, or nil when metrics are off.
+	Metrics net.Addr
+}
+
+// Options are settings that do not come from the environment. The zero value is what the
+// otus-relay command uses.
+type Options struct {
+	// Version is logged at startup.
+	Version string
+	// Ready, if set, is called once the listeners are bound and the relay accepts tunnels. Tests
+	// use it to learn the addresses when RELAY_LISTEN_ADDR or RELAY_METRICS_ADDR has port 0.
+	Ready func(Addrs)
+	// Metrics is the registry the relay counts in and serves. Nil means metrics.Default. Tests
+	// pass their own so that several relays in one process do not share counters.
+	Metrics *metrics.Registry
+	// MetricsListener, if set, serves the metrics instead of a listener on RELAY_METRICS_ADDR,
+	// which then may be empty. Run closes it. Tests use it for a random port, which
+	// RELAY_METRICS_ADDR does not allow.
+	MetricsListener net.Listener
+
+	// DialPort replaces port 443 for upstream connections, so a test can reach a fake image
+	// host on a random port. Clients still have to name port 443. Tests only: zero, the default,
+	// keeps 443.
+	DialPort uint16
+	// GenerateKey makes Privacy Pass issuer keys. Nil means fresh RSA-2048 keys. Tests only, with
+	// the fixed keys of package pptest.
+	GenerateKey func() (*rsa.PrivateKey, error)
+}
+
+// Run runs the relay described by cfg until ctx is done, then shuts down gracefully, giving
+// open tunnels cfg.ShutdownTimeout to finish. It returns nil after a shutdown that ctx asked
+// for, and an error if the relay could not start or a listener failed.
+//
+// Configuration warnings go to stderr whether logging is on or not. Logs, if cfg turns them on,
+// also go to stderr.
+func Run(ctx context.Context, cfg *config.Config, stderr io.Writer, opts Options) error {
+	for _, w := range cfg.Warnings {
+		_, _ = fmt.Fprintln(stderr, "otus-relay: warning: "+w)
+	}
+	logger := newLogger(cfg, stderr)
+	reg := opts.Metrics
+	if reg == nil {
+		reg = metrics.Default
+	}
+
+	r, err := start(ctx, cfg, logger, reg, opts)
+	if err != nil {
+		logger.Error("relay: startup failed", "err", err)
+		return err
+	}
+	logger.Info("relay: started", "version", opts.Version, "auth", fmt.Sprint(cfg.Auth),
+		"tls", tlsMode(cfg), "metrics", r.metrics != nil)
+	if opts.Ready != nil {
+		opts.Ready(r.addrs)
+	}
+
+	var serveErr error
+	select {
+	case <-ctx.Done():
+		logger.Info("relay: shutting down")
+	case serveErr = <-r.errc:
+		logger.Error("relay: listener failed, shutting down", "err", serveErr)
+	}
+	r.shutdown(cfg.ShutdownTimeout, logger)
+	logger.Info("relay: stopped")
+	return serveErr
+}
+
+// relay is a started relay.
+type relay struct {
+	addrs     Addrs
+	accepting atomic.Bool
+	proxy     *proxy.Server
+	metrics   *http.Server
+	issuer    *privacypass.Issuer
+	// errc receives the first listener failure.
+	errc chan error
+	// stopLoops ends the background loops (interface addresses, key schedule).
+	stopLoops context.CancelFunc
+	loops     sync.WaitGroup
+	serving   sync.WaitGroup
+}
+
+// start builds every part and starts serving. On error everything it started is stopped again.
+func start(ctx context.Context, cfg *config.Config, logger *slog.Logger, reg *metrics.Registry, opts Options) (_ *relay, err error) {
+	r := &relay{errc: make(chan error, 2)}
+	var cleanup []func()
+	defer func() {
+		if err != nil {
+			for i := len(cleanup) - 1; i >= 0; i-- {
+				cleanup[i]()
+			}
+		}
+	}()
+	if opts.MetricsListener != nil {
+		cleanup = append(cleanup, func() { _ = opts.MetricsListener.Close() })
+	}
+
+	// Destination rules. The host's own addresses must be known before the first tunnel.
+	host := netguard.NewHostAddrs(nil)
+	if err := host.Refresh(); err != nil {
+		return nil, fmt.Errorf("read the addresses of this machine: %w", err)
+	}
+	dialer := &netguard.Dialer{
+		Policy: &netguard.Policy{
+			SelfAddrs: cfg.SelfAddrs,
+			Deny:      cfg.DenyCIDRs,
+			Allow:     cfg.AllowCIDRs,
+			Host:      host,
+		},
+		Timeout: cfg.DialTimeout,
+		Port:    opts.DialPort,
+	}
+
+	if cfg.HasAuth(config.AuthPrivacyPass) {
+		pc := issuerConfig(cfg)
+		pc.Logger = logger
+		pc.Metrics = reg
+		pc.GenerateKey = opts.GenerateKey
+		r.issuer, err = privacypass.New(pc)
+		if err != nil {
+			return nil, err
+		}
+		cleanup = append(cleanup, func() { _ = r.issuer.Close() })
+	}
+	authn, err := authenticator(cfg, r.issuer)
+	if err != nil {
+		return nil, err
+	}
+
+	tlsCfg, err := serverTLS(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	r.proxy, err = proxy.New(proxy.Config{
+		Auth:             authn,
+		Dialer:           dialer,
+		Handler:          r.handler(),
+		Logger:           logger,
+		Metrics:          reg,
+		HeadTimeout:      cfg.HeaderTimeout,
+		TunnelMaxBytes:   cfg.MaxTunnelBytes,
+		TunnelLifetime:   cfg.TunnelLifetime,
+		TunnelIdle:       cfg.IdleTimeout,
+		PerClientTunnels: cfg.MaxTunnelsPerClient,
+		MaxDials:         cfg.MaxDials,
+		MaxTunnels:       cfg.MaxTunnels,
+		// Connections in any state, including handshakes and issuance requests, scale with the
+		// tunnel limits instead of staying at the proxy's fixed defaults.
+		MaxConns:       scaled(cfg.MaxTunnels),
+		PerClientConns: scaled(cfg.MaxTunnelsPerClient),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", cfg.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen on RELAY_LISTEN_ADDR: %w", err)
+	}
+	cleanup = append(cleanup, func() { _ = ln.Close() })
+	r.addrs.Main = ln.Addr()
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
+
+	mln := opts.MetricsListener
+	if mln == nil && cfg.MetricsAddr != "" {
+		mln, err = lc.Listen(ctx, "tcp", cfg.MetricsAddr)
+		if err != nil {
+			return nil, fmt.Errorf("listen on RELAY_METRICS_ADDR: %w", err)
+		}
+	}
+	if mln != nil {
+		r.addrs.Metrics = mln.Addr()
+		r.metrics = metricsServer(reg)
+	}
+
+	// Nothing below fails.
+	loopCtx, stopLoops := context.WithCancel(context.WithoutCancel(ctx))
+	r.stopLoops = stopLoops
+	r.loops.Go(func() { host.Run(loopCtx, hostAddrsEvery) })
+	if r.issuer != nil {
+		r.loops.Go(func() { _ = r.issuer.Run(loopCtx) })
+	}
+	r.accepting.Store(true)
+	r.serving.Go(func() {
+		if err := r.proxy.Serve(ln); !errors.Is(err, proxy.ErrServerClosed) {
+			r.errc <- err
+		}
+	})
+	if mln != nil {
+		r.serving.Go(func() {
+			if err := r.metrics.Serve(mln); !errors.Is(err, http.ErrServerClosed) {
+				r.errc <- err
+			}
+		})
+	}
+	return r, nil
+}
+
+// shutdown stops accepting, lets tunnels finish for up to timeout, then stops everything else.
+func (r *relay) shutdown(timeout time.Duration, logger *slog.Logger) {
+	r.accepting.Store(false)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := r.proxy.Shutdown(ctx); err != nil {
+		logger.Info("relay: shutdown timeout reached, closed the remaining tunnels")
+	}
+	if r.metrics != nil {
+		mctx, mcancel := context.WithTimeout(context.Background(), metricsShutdownTimeout)
+		if err := r.metrics.Shutdown(mctx); err != nil {
+			_ = r.metrics.Close()
+		}
+		mcancel()
+	}
+	r.serving.Wait()
+	r.stopLoops()
+	r.loops.Wait()
+	if r.issuer != nil {
+		if err := r.issuer.Close(); err != nil {
+			logger.Error("relay: closing the spent-token stores failed", "err", err)
+		}
+	}
+}
+
+// handler serves the plain HTTP requests of the main listener: /healthz, and the Privacy Pass
+// issuer when it is on.
+func (r *relay) handler() http.Handler {
+	var issuer http.Handler
+	if r.issuer != nil {
+		issuer = r.issuer.Handler()
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == HealthPath {
+			r.serveHealth(w, req)
+			return
+		}
+		if issuer != nil {
+			issuer.ServeHTTP(w, req)
+			return
+		}
+		http.NotFound(w, req)
+	})
+}
+
+func (r *relay) serveHealth(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if !r.accepting.Load() {
+		http.Error(w, "shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = io.WriteString(w, "ok\n")
+}
+
+// metricsServer serves the registry at MetricsPath and nothing else.
+func metricsServer(reg *metrics.Registry) *http.Server {
+	mux := http.NewServeMux()
+	mux.Handle("GET "+MetricsPath, reg.Handler())
+	return &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    8 << 10,
+		// net/http logs failed handshakes and similar with the client's address. Drop them.
+		ErrorLog: log.New(io.Discard, "", 0),
+	}
+}
+
+// issuerConfig is the Privacy Pass part of cfg. Run and the keys mirror command use the same.
+func issuerConfig(cfg *config.Config) privacypass.Config {
+	return privacypass.Config{
+		PublicName:     cfg.PublicName,
+		KeyDir:         cfg.KeyDir,
+		Rotation:       cfg.KeyRotation,
+		PoWBits:        cfg.PoWBits,
+		IssuancePerDay: cfg.IssuancePerDay,
+		BatchMax:       cfg.BatchMax,
+		SpentCap:       int64(cfg.SpentMax),
+	}
+}
+
+// authenticator builds the chain of RELAY_AUTH, in the configured order.
+func authenticator(cfg *config.Config, issuer *privacypass.Issuer) (auth.Authenticator, error) {
+	var chain auth.Chain
+	for _, mode := range cfg.Auth {
+		switch mode {
+		case config.AuthPrivacyPass:
+			if issuer == nil {
+				return nil, errors.New("privacypass: issuer missing")
+			}
+			chain = append(chain, issuer)
+		case config.AuthStatic:
+			s, err := auth.NewStatic(cfg.StaticTokenValues())
+			if err != nil {
+				return nil, fmt.Errorf("RELAY_STATIC_TOKENS: %w", err)
+			}
+			chain = append(chain, s)
+		case config.AuthNone:
+			// config refuses this already; check again, an open proxy must never happen by
+			// accident.
+			if !cfg.AllowUnauthenticated || len(cfg.Auth) != 1 {
+				return nil, errors.New("RELAY_AUTH: none needs RELAY_ALLOW_UNAUTHENTICATED=true and no other mode")
+			}
+			chain = append(chain, auth.None{})
+		default:
+			return nil, fmt.Errorf("RELAY_AUTH: unknown mode %q", mode)
+		}
+	}
+	if len(chain) == 0 {
+		return nil, errors.New("RELAY_AUTH: no authentication mode")
+	}
+	if len(chain) == 1 {
+		return chain[0], nil
+	}
+	return chain, nil
+}
+
+// serverTLS returns the TLS config of the main listener, or nil for plain HTTP.
+func serverTLS(cfg *config.Config) (*tls.Config, error) {
+	switch {
+	case cfg.UnsafePlaintext:
+		return nil, nil
+	case cfg.ACME:
+		// TLS-ALPN-01 only: the validation arrives on this listener with ALPN acme-tls/1. There
+		// is no port 80 listener, so HTTP-01 is never offered.
+		if err := os.MkdirAll(cfg.ACMECacheDir, 0o700); err != nil {
+			return nil, fmt.Errorf("RELAY_ACME_CACHE_DIR: %w", err)
+		}
+		m := &autocert.Manager{
+			Prompt:     autocert.AcceptTOS,
+			HostPolicy: autocert.HostWhitelist(cfg.PublicName),
+			Cache:      autocert.DirCache(cfg.ACMECacheDir),
+			Email:      cfg.ACMEEmail,
+			Client:     &acme.Client{DirectoryURL: cfg.ACMEDirectoryURL},
+		}
+		return proxy.TLSConfig(m.GetCertificate, proxy.ACMEProtocol), nil
+	case cfg.TLSCertFile != "":
+		// Read once. A renewed certificate takes effect at the next start.
+		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("RELAY_TLS_CERT_FILE and RELAY_TLS_KEY_FILE: %w", err)
+		}
+		return proxy.TLSConfig(func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return &cert, nil
+		}), nil
+	}
+	return nil, errors.New("no TLS source")
+}
+
+func tlsMode(cfg *config.Config) string {
+	switch {
+	case cfg.UnsafePlaintext:
+		return "off"
+	case cfg.ACME:
+		return "acme"
+	}
+	return "files"
+}
+
+// scaled returns 4n, the connection limit for a tunnel limit of n, without overflowing.
+func scaled(n int) int {
+	const factor = 4
+	if n > int(^uint(0)>>1)/factor {
+		return n
+	}
+	return factor * n
+}
+
+// newLogger logs to stderr at cfg's level and format, or nowhere when logging is off.
+func newLogger(cfg *config.Config, stderr io.Writer) *slog.Logger {
+	level, on := cfg.LogLevel.Slog()
+	if !on {
+		return slog.New(slog.DiscardHandler)
+	}
+	ho := &slog.HandlerOptions{Level: level}
+	if cfg.LogFormat == config.LogJSON {
+		return slog.New(slog.NewJSONHandler(stderr, ho))
+	}
+	return slog.New(slog.NewTextHandler(stderr, ho))
+}
