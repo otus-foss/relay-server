@@ -247,10 +247,11 @@ well: the file has a stable `https://` address and a public history.
    sudo -u otus-relay /usr/local/bin/otus-relay keys mirror > relay.example.com.json
    ```
 
-   The command reads the keys in `RELAY_KEY_DIR` and no other setting, so it needs neither the
-   env file nor a token. It only reads, and the running relay is not disturbed. If you moved
-   the keys with `RELAY_KEY_DIR`, pass it along:
-   `sudo -u otus-relay env RELAY_KEY_DIR=/your/keys /usr/local/bin/otus-relay keys mirror`.
+   The command reads the keys in `RELAY_KEY_DIR`, and `RELAY_KEY_ROTATION` and
+   `RELAY_BATCH_MAX`, and no other setting, so it needs neither the env file nor a token. It
+   only reads, and the running relay is not disturbed. If you set any of the three in the env
+   file, pass the same values along:
+   `sudo -u otus-relay env RELAY_KEY_DIR=/your/keys RELAY_KEY_ROTATION=1440h /usr/local/bin/otus-relay keys mirror`.
    Do not run it as root or as another user: the state directory is closed to everyone but
    `otus-relay`, and should stay so.
 
@@ -315,15 +316,16 @@ addresses, destination hosts, tokens and per-tunnel records out of its logs.
 
 ## Commands
 
-`otus-relay` with no arguments runs the relay. The other commands read the same `RELAY_`
-settings, so run them with the relay's environment (`docker compose exec relay ...`, or
-`systemd-run` as in [the key mirror](#the-key-mirror) section):
+`otus-relay` with no arguments runs the relay. `healthcheck` reads the same `RELAY_` settings,
+so run it with the relay's environment (`docker compose exec relay ...`, or `systemd-run` as in
+[Check that it works](#check-that-it-works)). `keys mirror` reads only three of them, as
+[the key mirror](#the-key-mirror) section shows.
 
 | Command | What it does |
 |---|---|
 | `otus-relay` or `otus-relay serve` | Runs the relay until it gets `SIGINT` or `SIGTERM`, then gives open tunnels `RELAY_SHUTDOWN_TIMEOUT` to finish. A second signal stops it at once. |
 | `otus-relay healthcheck` | Exits 0 when the local relay answers `/healthz` with `200`, else 1. See [Check that it works](#check-that-it-works). |
-| `otus-relay keys mirror` | Prints the [key mirror](#the-key-mirror) document. Read-only, safe while the relay runs. Needs `privacypass` in `RELAY_AUTH` and a relay that started once. |
+| `otus-relay keys mirror` | Prints the [key mirror](#the-key-mirror) document. Read-only, safe while the relay runs. Reads only `RELAY_KEY_DIR`, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`. Needs a relay with `privacypass` that started once. |
 | `otus-relay version` | Prints the version. |
 | `otus-relay help` | Lists the commands. |
 

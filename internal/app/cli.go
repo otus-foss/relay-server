@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/otus-foss/relay-server/internal/config"
@@ -35,6 +36,7 @@ Commands:
   healthcheck    Ask the relay running on this machine for /healthz, with the same settings.
                  Exit status 0 when it answers 200, else 1.
   keys mirror    Print the key mirror document for the keys in RELAY_KEY_DIR (Privacy Pass).
+                 Reads only RELAY_KEY_DIR, RELAY_KEY_ROTATION and RELAY_BATCH_MAX.
                  Read-only; works while the relay runs.
   version        Print the version.
   help           Print this help.
@@ -90,9 +92,16 @@ func usageError(env Env, msg string) int {
 	return ExitUsage
 }
 
-// loadConfig reads the configuration. On error it prints every problem, one per line, to stderr.
-func loadConfig(env Env) (*config.Config, bool) {
-	cfg, err := config.LoadEnviron(env.Environ)
+// loadConfig reads the configuration. It prints the warnings to stderr, unless quiet is set and
+// the configuration is valid, then every problem, one per line. With an invalid configuration
+// the warnings are the hints about unknown variables, which often explain a missing setting.
+func loadConfig(env Env, quiet bool) (*config.Config, bool) {
+	cfg, warnings, err := config.LoadEnviron(env.Environ)
+	if err != nil || !quiet {
+		for _, w := range warnings {
+			_, _ = fmt.Fprintln(env.Stderr, "otus-relay: warning: "+w)
+		}
+	}
 	if err != nil {
 		_, _ = fmt.Fprintln(env.Stderr, err)
 		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: the configuration is not valid; docs/configuration.md lists every setting")
@@ -102,7 +111,7 @@ func loadConfig(env Env) (*config.Config, bool) {
 }
 
 func serve(ctx context.Context, env Env) int {
-	cfg, ok := loadConfig(env)
+	cfg, ok := loadConfig(env, false)
 	if !ok {
 		return ExitError
 	}
@@ -113,8 +122,10 @@ func serve(ctx context.Context, env Env) int {
 	return ExitOK
 }
 
+// healthcheck keeps quiet about warnings of a valid configuration: Docker runs it every 30
+// seconds and keeps its output, and serve has printed them once already.
 func healthcheck(ctx context.Context, env Env) int {
-	cfg, ok := loadConfig(env)
+	cfg, ok := loadConfig(env, true)
 	if !ok {
 		return ExitError
 	}
@@ -184,16 +195,21 @@ func checkHealth(ctx context.Context, cfg *config.Config) error {
 	return nil
 }
 
+// keysMirror prints the key mirror document. It reads RELAY_KEY_DIR, RELAY_KEY_ROTATION and
+// RELAY_BATCH_MAX and nothing else, so it works next to a running relay in a shell without the
+// relay's other settings, such as a static tokens file only the service can read.
 func keysMirror(env Env) int {
-	cfg, ok := loadConfig(env)
-	if !ok {
+	m, err := config.MirrorFromEnv(environGetenv(env.Environ))
+	if err != nil {
+		_, _ = fmt.Fprintln(env.Stderr, err)
+		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: keys mirror: the settings are not valid; docs/configuration.md lists them")
 		return ExitError
 	}
-	if !cfg.HasAuth(config.AuthPrivacyPass) {
-		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: keys mirror: RELAY_AUTH does not include privacypass, so there are no issuer keys")
-		return ExitError
-	}
-	doc, err := privacypass.ExportMirror(issuerConfig(cfg))
+	doc, err := privacypass.ExportMirror(privacypass.Config{
+		KeyDir:   m.KeyDir,
+		Rotation: m.KeyRotation,
+		BatchMax: m.BatchMax,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: keys mirror:", err)
 		return ExitError
@@ -203,4 +219,16 @@ func keysMirror(env Env) int {
 		return ExitError
 	}
 	return ExitOK
+}
+
+// environGetenv returns a getenv for environ ("NAME=value" entries). The last entry of a name
+// wins, as with os.Getenv.
+func environGetenv(environ []string) func(string) string {
+	m := make(map[string]string, len(environ))
+	for _, kv := range environ {
+		if name, value, ok := strings.Cut(kv, "="); ok {
+			m[name] = value
+		}
+	}
+	return func(name string) string { return m[name] }
 }

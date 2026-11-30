@@ -390,6 +390,10 @@ func TestHealthAndMetrics(t *testing.T) {
 			t.Errorf("metrics contain %q", bad)
 		}
 	}
+	// The Bearer requests went to the static mode only.
+	if strings.Contains(text, "relay_privacypass_refused_total{") {
+		t.Errorf("Bearer requests counted as Privacy Pass refusals:\n%s", text)
+	}
 	// The metrics listener serves nothing else.
 	for _, path := range []string{"/", app.HealthPath, privacypass.DirectoryPath, "/debug/pprof/"} {
 		if code, _ := fetchText(t, hc, "http://"+r.metricsAddr+path); code != http.StatusNotFound {

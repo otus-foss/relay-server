@@ -3,7 +3,9 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/otus-foss/relay-server/internal/auth"
 	"github.com/otus-foss/relay-server/internal/config"
+	"github.com/otus-foss/relay-server/internal/metrics"
+	"github.com/otus-foss/relay-server/internal/privacypass"
 	"github.com/otus-foss/relay-server/internal/privacypass/pptest"
 	"github.com/otus-foss/relay-server/internal/proxy"
 )
@@ -30,12 +34,14 @@ func loadEnv(t *testing.T, env map[string]string) *config.Config {
 	return cfg
 }
 
+// plainEnv is a local test relay: plain HTTP on loopback without authentication. Static tokens
+// over plain HTTP are refused by config.
 func plainEnv() map[string]string {
 	return map[string]string{
-		"RELAY_LISTEN_ADDR":      "127.0.0.1:0",
-		"RELAY_UNSAFE_PLAINTEXT": "true",
-		"RELAY_AUTH":             "static",
-		"RELAY_STATIC_TOKENS":    token,
+		"RELAY_LISTEN_ADDR":           "127.0.0.1:0",
+		"RELAY_UNSAFE_PLAINTEXT":      "true",
+		"RELAY_AUTH":                  "none",
+		"RELAY_ALLOW_UNAUTHENTICATED": "true",
 	}
 }
 
@@ -79,14 +85,20 @@ func TestBadConfigIsReported(t *testing.T) {
 		"RELAY_AUTH":          "static",
 		"RELAY_STATIC_TOKENS": "short-secret-x",
 		"RELAY_LOG":           "off",
+		"RELAY_AUTHH":         "static",
 	}
-	for _, cmd := range [][]string{nil, {"serve"}, {"healthcheck"}, {"keys", "mirror"}} {
+	for _, cmd := range [][]string{nil, {"serve"}, {"healthcheck"}} {
 		code, _, stderr := run(env, cmd...)
 		if code != ExitError {
 			t.Errorf("%v: exit %d, want %d", cmd, code, ExitError)
 		}
 		if !strings.Contains(stderr, "RELAY_STATIC_TOKENS:") || !strings.Contains(stderr, "RELAY_ACME:") {
 			t.Errorf("%v: stderr lacks the problems: %q", cmd, stderr)
+		}
+		// The hint about the unknown name comes first, once.
+		if !strings.HasPrefix(stderr, `otus-relay: warning: "RELAY_AUTHH" is not a setting`) ||
+			strings.Count(stderr, "RELAY_AUTHH") != 1 {
+			t.Errorf("%v: stderr lacks the unknown variable hint: %q", cmd, stderr)
 		}
 		if strings.Contains(stderr, "short-secret") {
 			t.Errorf("%v: stderr repeats the token", cmd)
@@ -95,33 +107,77 @@ func TestBadConfigIsReported(t *testing.T) {
 }
 
 func TestKeysMirror(t *testing.T) {
-	env := plainEnv()
-	if code, _, stderr := run(env, "keys", "mirror"); code != ExitError || !strings.Contains(stderr, "does not include privacypass") {
-		t.Errorf("without privacypass: exit %d, %q", code, stderr)
+	// Only RELAY_KEY_DIR, RELAY_KEY_ROTATION and RELAY_BATCH_MAX matter: the rest of this
+	// configuration is invalid, and a tokens file that cannot be read is no obstacle.
+	env := map[string]string{
+		"RELAY_AUTH":               "static",
+		"RELAY_STATIC_TOKENS_FILE": filepath.Join(t.TempDir(), "unreadable"),
+		"RELAY_KEY_DIR":            t.TempDir(),
 	}
-	env["RELAY_AUTH"] = "privacypass"
-	env["RELAY_PUBLIC_NAME"] = "relay.example.com"
-	env["RELAY_KEY_DIR"] = t.TempDir()
 	if code, _, stderr := run(env, "keys", "mirror"); code != ExitError || !strings.Contains(stderr, "start the relay first") {
 		t.Errorf("empty key dir: exit %d, %q", code, stderr)
 	}
+	env["RELAY_KEY_ROTATION"] = "30d"
+	env["RELAY_BATCH_MAX"] = "0"
+	code, _, stderr := run(env, "keys", "mirror")
+	if code != ExitError || !strings.Contains(stderr, `RELAY_KEY_ROTATION: "30d" is not a duration`) ||
+		!strings.Contains(stderr, "RELAY_BATCH_MAX: 0 is out of range") {
+		t.Errorf("bad settings: exit %d, %q", code, stderr)
+	}
+
+	// After a start, the mirror lists the issuer's keys with its batch max.
+	dir := t.TempDir()
+	env = plainEnv()
+	env["RELAY_AUTH"] = "privacypass"
+	env["RELAY_ALLOW_UNAUTHENTICATED"] = ""
+	env["RELAY_PUBLIC_NAME"] = "relay.example.com"
+	env["RELAY_KEY_DIR"] = dir
+	env["RELAY_KEY_ROTATION"] = "96h"
+	env["RELAY_BATCH_MAX"] = "7"
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := Run(ctx, loadEnv(t, env), &bytes.Buffer{}, Options{
+		Ready:       func(Addrs) { cancel() },
+		Metrics:     metrics.NewRegistry(),
+		GenerateKey: (&pptest.Generator{}).Generate,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := run(map[string]string{"RELAY_KEY_DIR": dir, "RELAY_KEY_ROTATION": "96h", "RELAY_BATCH_MAX": "7"}, "keys", "mirror")
+	var doc privacypass.Directory
+	if code != ExitOK || json.Unmarshal([]byte(stdout), &doc) != nil || len(doc.TokenKeys) == 0 || doc.BatchMax != 7 {
+		t.Errorf("mirror after a start: exit %d, %q, %q", code, stdout, stderr)
+	}
 }
 
-func TestWarningsAlwaysPrinted(t *testing.T) {
+func TestWarningsPrinted(t *testing.T) {
 	env := plainEnv()
 	env["RELAY_LOG"] = "off"
-	cfg := loadEnv(t, env)
-	var stderr bytes.Buffer
-	ctx, cancel := context.WithCancel(context.Background())
-	err := Run(ctx, cfg, &stderr, Options{Ready: func(Addrs) { cancel() }})
+	env["RELAY_LISTEN_ADDR"] = "127.0.0.1:1"
+	// healthcheck is quiet about the warnings of a valid configuration.
+	if _, _, stderr := run(env, "healthcheck"); strings.Contains(stderr, "warning") {
+		t.Errorf("healthcheck printed warnings: %q", stderr)
+	}
+	// serve prints them once, with logging off. The port is taken, so serve stops at once.
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stderr.String(), "otus-relay: warning: RELAY_UNSAFE_PLAINTEXT") {
-		t.Errorf("warning missing with logging off: %q", stderr.String())
+	defer func() { _ = busy.Close() }()
+	env["RELAY_LISTEN_ADDR"] = busy.Addr().String()
+	code, _, stderr := run(env, "serve")
+	if code != ExitError || strings.Count(stderr, "otus-relay: warning: RELAY_UNSAFE_PLAINTEXT") != 1 ||
+		strings.Count(stderr, "otus-relay: warning: RELAY_AUTH=none") != 1 {
+		t.Errorf("serve: exit %d, stderr %q", code, stderr)
 	}
-	if strings.Contains(stderr.String(), "relay: started") {
-		t.Errorf("logs written with logging off: %q", stderr.String())
+	// Run itself prints none: Main already did.
+	var buf bytes.Buffer
+	ctx, cancel := context.WithCancel(context.Background())
+	env["RELAY_LISTEN_ADDR"] = "127.0.0.1:0"
+	if err := Run(ctx, loadEnv(t, env), &buf, Options{Ready: func(Addrs) { cancel() }, Metrics: metrics.NewRegistry()}); err != nil {
+		t.Fatal(err)
+	}
+	if buf.Len() != 0 {
+		t.Errorf("Run wrote %q with logging off", buf.String())
 	}
 }
 
@@ -149,18 +205,23 @@ func TestStartupFailures(t *testing.T) {
 		"metrics":      {map[string]string{"RELAY_METRICS_ADDR": busy.Addr().String()}, "RELAY_METRICS_ADDR"},
 		"cert":         {map[string]string{"RELAY_UNSAFE_PLAINTEXT": "", "RELAY_TLS_CERT_FILE": notPEM, "RELAY_TLS_KEY_FILE": notPEM}, "RELAY_TLS_CERT_FILE"},
 		"acme cache":   {map[string]string{"RELAY_UNSAFE_PLAINTEXT": "", "RELAY_ACME": "true", "RELAY_PUBLIC_NAME": "relay.example.com", "RELAY_ACME_CACHE_DIR": filepath.Join(blocked, "acme")}, "RELAY_ACME_CACHE_DIR"},
-		"issuer keys":  {map[string]string{"RELAY_AUTH": "privacypass", "RELAY_PUBLIC_NAME": "relay.example.com", "RELAY_KEY_DIR": filepath.Join(blocked, "keys")}, "key dir"},
+		"issuer keys":  {map[string]string{"RELAY_AUTH": "privacypass", "RELAY_ALLOW_UNAUTHENTICATED": "", "RELAY_PUBLIC_NAME": "relay.example.com", "RELAY_KEY_DIR": filepath.Join(blocked, "keys")}, "key dir"},
 		"logs on fail": {map[string]string{"RELAY_LISTEN_ADDR": busy.Addr().String(), "RELAY_LOG": "error", "RELAY_LOG_FORMAT": "json"}, `"msg":"relay: startup failed"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := plainEnv()
 			for k, v := range tc.env {
-				env[k] = v
+				if v == "" {
+					delete(env, k)
+				} else {
+					env[k] = v
+				}
 			}
 			cfg := loadEnv(t, env)
 			var stderr bytes.Buffer
 			err := Run(context.Background(), cfg, &stderr, Options{
 				Ready:       func(Addrs) { t.Error("relay started") },
+				Metrics:     metrics.NewRegistry(),
 				GenerateKey: (&pptest.Generator{}).Generate,
 			})
 			if err == nil {
@@ -173,13 +234,50 @@ func TestStartupFailures(t *testing.T) {
 	}
 }
 
+// TestNoKeysWithoutListener checks the startup order: a port that is taken stops the relay before
+// the issuer makes its first key.
+func TestNoKeysWithoutListener(t *testing.T) {
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Close() }()
+	for _, v := range []string{"RELAY_LISTEN_ADDR", "RELAY_METRICS_ADDR"} {
+		t.Run(v, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "keys")
+			env := plainEnv()
+			delete(env, "RELAY_ALLOW_UNAUTHENTICATED")
+			env["RELAY_AUTH"] = "privacypass"
+			env["RELAY_PUBLIC_NAME"] = "relay.example.com"
+			env["RELAY_KEY_DIR"] = dir
+			env[v] = busy.Addr().String()
+			err := Run(context.Background(), loadEnv(t, env), &bytes.Buffer{}, Options{
+				Ready:       func(Addrs) { t.Error("relay started") },
+				Metrics:     metrics.NewRegistry(),
+				GenerateKey: (&pptest.Generator{}).Generate,
+			})
+			if err == nil || !strings.Contains(err.Error(), v) {
+				t.Fatalf("Run = %v, want a %s error", err, v)
+			}
+			if entries, err := os.ReadDir(dir); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("key dir after a failed bind: %v, %v", entries, err)
+			}
+		})
+	}
+}
+
 func TestMetricsListenerClosedOnFailure(t *testing.T) {
 	ml, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	busy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = busy.Close() }()
 	env := plainEnv()
-	env["RELAY_LISTEN_ADDR"] = "256.0.0.1:1"
+	env["RELAY_LISTEN_ADDR"] = busy.Addr().String()
 	err = Run(context.Background(), loadEnv(t, env), &bytes.Buffer{}, Options{MetricsListener: ml})
 	if err == nil {
 		t.Fatal("Run succeeded")
@@ -217,6 +315,87 @@ func TestAuthenticator(t *testing.T) {
 	cfg.Auth = []config.AuthMode{"bogus"}
 	if _, err := authenticator(cfg, nil); err == nil {
 		t.Error("an unknown mode was accepted")
+	}
+}
+
+// TestAuthByScheme checks that each credential reaches only the mode of its scheme: a Bearer
+// secret, or no credential at all, leaves the Privacy Pass counters alone.
+func TestAuthByScheme(t *testing.T) {
+	reg := metrics.NewRegistry()
+	issuer, err := privacypass.New(privacypass.Config{
+		PublicName:  "relay.example.com",
+		KeyDir:      t.TempDir(),
+		Metrics:     reg,
+		GenerateKey: (&pptest.Generator{}).Generate,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = issuer.Close() }()
+	cfg := &config.Config{
+		Auth:         []config.AuthMode{config.AuthPrivacyPass, config.AuthStatic},
+		StaticTokens: []config.Secret{token},
+	}
+	a, err := authenticator(cfg, issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := a.Challenges()
+	if len(ch) < 2 || !strings.HasPrefix(ch[0], "PrivateToken challenge=") || ch[len(ch)-1] != "Bearer" {
+		t.Errorf("challenges = %q, want PrivateToken then Bearer", ch)
+	}
+	refused := func() string {
+		var b bytes.Buffer
+		if _, err := reg.WriteTo(&b); err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, line := range strings.Split(b.String(), "\n") {
+			if strings.HasPrefix(line, "relay_privacypass_refused_total{") && !strings.HasSuffix(line, " 0") {
+				out = append(out, line)
+			}
+		}
+		return strings.Join(out, "; ")
+	}
+	ctx := context.Background()
+	for value, want := range map[string]error{
+		"Bearer " + token:         nil,
+		"bearer " + token:         nil,
+		"BEARER  " + token:        nil,
+		"Bearer " + token + "x":   auth.ErrUnauthorized,
+		"Bearer":                  auth.ErrUnauthorized,
+		"":                        auth.ErrUnauthorized,
+		"Basic Zm9vOmJhcg==":      auth.ErrUnauthorized,
+		token:                     auth.ErrUnauthorized,
+		"PrivateTokenX token=abc": auth.ErrUnauthorized,
+	} {
+		if err := a.Authenticate(ctx, value); !errors.Is(err, want) {
+			t.Errorf("%.20q: %v, want %v", value, err, want)
+		}
+	}
+	if got := refused(); got != "" {
+		t.Errorf("credentials for no or other schemes moved the Privacy Pass counters: %s", got)
+	}
+	// A PrivateToken credential reaches the issuer, and only the issuer.
+	for _, value := range []string{"PrivateToken token=" + token, "privatetoken token=AAAA"} {
+		if err := a.Authenticate(ctx, value); !errors.Is(err, auth.ErrUnauthorized) {
+			t.Errorf("%.20q: %v", value, err)
+		}
+	}
+	if got := refused(); !strings.Contains(got, `reason="redeem_malformed"} 2`) {
+		t.Errorf("malformed tokens: counters %q", got)
+	}
+
+	// One mode alone routes the same way.
+	cfg.Auth = []config.AuthMode{config.AuthStatic}
+	if a, err = authenticator(cfg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Authenticate(ctx, "Bearer "+token); err != nil {
+		t.Errorf("static alone: %v", err)
+	}
+	if ch := a.Challenges(); len(ch) != 1 || ch[0] != "Bearer" {
+		t.Errorf("static alone: challenges %q", ch)
 	}
 }
 

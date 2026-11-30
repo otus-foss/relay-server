@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,12 +84,9 @@ type Options struct {
 // open tunnels cfg.ShutdownTimeout to finish. It returns nil after a shutdown that ctx asked
 // for, and an error if the relay could not start or a listener failed.
 //
-// Configuration warnings go to stderr whether logging is on or not. Logs, if cfg turns them on,
-// also go to stderr.
+// Logs, if cfg turns them on, go to stderr. Run does not print cfg.Warnings: Main prints them
+// when it reads the configuration, whether logging is on or not.
 func Run(ctx context.Context, cfg *config.Config, stderr io.Writer, opts Options) error {
-	for _, w := range cfg.Warnings {
-		_, _ = fmt.Fprintln(stderr, "otus-relay: warning: "+w)
-	}
 	logger := newLogger(cfg, stderr)
 	reg := opts.Metrics
 	if reg == nil {
@@ -164,6 +162,37 @@ func start(ctx context.Context, cfg *config.Config, logger *slog.Logger, reg *me
 		Port:    opts.DialPort,
 	}
 
+	tlsCfg, err := serverTLS(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	// Bind the listeners before the issuer makes keys, so a port that is taken leaves nothing
+	// behind in RELAY_KEY_DIR.
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", cfg.ListenAddr)
+	if err != nil {
+		return nil, fmt.Errorf("listen on RELAY_LISTEN_ADDR: %w", err)
+	}
+	cleanup = append(cleanup, func() { _ = ln.Close() })
+	r.addrs.Main = ln.Addr()
+	if tlsCfg != nil {
+		ln = tls.NewListener(ln, tlsCfg)
+	}
+
+	mln := opts.MetricsListener
+	if mln == nil && cfg.MetricsAddr != "" {
+		mln, err = lc.Listen(ctx, "tcp", cfg.MetricsAddr)
+		if err != nil {
+			return nil, fmt.Errorf("listen on RELAY_METRICS_ADDR: %w", err)
+		}
+		cleanup = append(cleanup, func() { _ = mln.Close() })
+	}
+	if mln != nil {
+		r.addrs.Metrics = mln.Addr()
+		r.metrics = metricsServer(reg)
+	}
+
 	if cfg.HasAuth(config.AuthPrivacyPass) {
 		pc := issuerConfig(cfg)
 		pc.Logger = logger
@@ -176,11 +205,6 @@ func start(ctx context.Context, cfg *config.Config, logger *slog.Logger, reg *me
 		cleanup = append(cleanup, func() { _ = r.issuer.Close() })
 	}
 	authn, err := authenticator(cfg, r.issuer)
-	if err != nil {
-		return nil, err
-	}
-
-	tlsCfg, err := serverTLS(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -205,29 +229,6 @@ func start(ctx context.Context, cfg *config.Config, logger *slog.Logger, reg *me
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	var lc net.ListenConfig
-	ln, err := lc.Listen(ctx, "tcp", cfg.ListenAddr)
-	if err != nil {
-		return nil, fmt.Errorf("listen on RELAY_LISTEN_ADDR: %w", err)
-	}
-	cleanup = append(cleanup, func() { _ = ln.Close() })
-	r.addrs.Main = ln.Addr()
-	if tlsCfg != nil {
-		ln = tls.NewListener(ln, tlsCfg)
-	}
-
-	mln := opts.MetricsListener
-	if mln == nil && cfg.MetricsAddr != "" {
-		mln, err = lc.Listen(ctx, "tcp", cfg.MetricsAddr)
-		if err != nil {
-			return nil, fmt.Errorf("listen on RELAY_METRICS_ADDR: %w", err)
-		}
-	}
-	if mln != nil {
-		r.addrs.Metrics = mln.Addr()
-		r.metrics = metricsServer(reg)
 	}
 
 	// Nothing below fails.
@@ -329,7 +330,7 @@ func metricsServer(reg *metrics.Registry) *http.Server {
 	}
 }
 
-// issuerConfig is the Privacy Pass part of cfg. Run and the keys mirror command use the same.
+// issuerConfig is the Privacy Pass part of cfg.
 func issuerConfig(cfg *config.Config) privacypass.Config {
 	return privacypass.Config{
 		PublicName:     cfg.PublicName,
@@ -339,43 +340,83 @@ func issuerConfig(cfg *config.Config) privacypass.Config {
 		IssuancePerDay: cfg.IssuancePerDay,
 		BatchMax:       cfg.BatchMax,
 		SpentCap:       int64(cfg.SpentMax),
+
+		AllowMissingSpentStore: cfg.UnsafeAllowMissingSpentStore,
+		AllowKeyReset:          cfg.UnsafeKeyReset,
 	}
 }
 
-// authenticator builds the chain of RELAY_AUTH, in the configured order.
+// authenticator builds the authenticator of RELAY_AUTH. privacypass and static are picked by the
+// scheme of the Proxy-Authorization value, so a credential only ever reaches the mode it is for:
+// a Bearer secret never counts as a malformed Privacy Pass token, and a PrivateToken never goes
+// through the static comparison. none admits everyone and stands alone.
 func authenticator(cfg *config.Config, issuer *privacypass.Issuer) (auth.Authenticator, error) {
-	var chain auth.Chain
+	if cfg.HasAuth(config.AuthNone) {
+		// config refuses this already; check again, an open proxy must never happen by accident.
+		if !cfg.AllowUnauthenticated || len(cfg.Auth) != 1 {
+			return nil, errors.New("RELAY_AUTH: none needs RELAY_ALLOW_UNAUTHENTICATED=true and no other mode")
+		}
+		return auth.None{}, nil
+	}
+	var d schemeAuth
 	for _, mode := range cfg.Auth {
 		switch mode {
 		case config.AuthPrivacyPass:
 			if issuer == nil {
 				return nil, errors.New("privacypass: issuer missing")
 			}
-			chain = append(chain, issuer)
+			d.add("PrivateToken", issuer)
 		case config.AuthStatic:
 			s, err := auth.NewStatic(cfg.StaticTokenValues())
 			if err != nil {
 				return nil, fmt.Errorf("RELAY_STATIC_TOKENS: %w", err)
 			}
-			chain = append(chain, s)
-		case config.AuthNone:
-			// config refuses this already; check again, an open proxy must never happen by
-			// accident.
-			if !cfg.AllowUnauthenticated || len(cfg.Auth) != 1 {
-				return nil, errors.New("RELAY_AUTH: none needs RELAY_ALLOW_UNAUTHENTICATED=true and no other mode")
-			}
-			chain = append(chain, auth.None{})
+			d.add("Bearer", s)
 		default:
 			return nil, fmt.Errorf("RELAY_AUTH: unknown mode %q", mode)
 		}
 	}
-	if len(chain) == 0 {
+	if len(d.modes) == 0 {
 		return nil, errors.New("RELAY_AUTH: no authentication mode")
 	}
-	if len(chain) == 1 {
-		return chain[0], nil
+	return &d, nil
+}
+
+// schemeAuth hands a Proxy-Authorization value to the authenticator of its scheme, matched
+// without regard to case (RFC 9110 section 11.1). A value with no scheme, or one no mode uses,
+// is refused without asking any of them. A 407 carries the challenges of every mode, in the
+// configured order.
+type schemeAuth struct {
+	modes []schemeMode
+}
+
+type schemeMode struct {
+	scheme string
+	auth.Authenticator
+}
+
+func (d *schemeAuth) add(scheme string, a auth.Authenticator) {
+	d.modes = append(d.modes, schemeMode{scheme, a})
+}
+
+// Authenticate implements auth.Authenticator.
+func (d *schemeAuth) Authenticate(ctx context.Context, value string) error {
+	scheme, _, _ := strings.Cut(value, " ")
+	for _, m := range d.modes {
+		if strings.EqualFold(scheme, m.scheme) {
+			return m.Authenticate(ctx, value)
+		}
 	}
-	return chain, nil
+	return auth.ErrUnauthorized
+}
+
+// Challenges implements auth.Authenticator.
+func (d *schemeAuth) Challenges() []string {
+	var out []string
+	for _, m := range d.modes {
+		out = append(out, m.Challenges()...)
+	}
+	return out
 }
 
 // serverTLS returns the TLS config of the main listener, or nil for plain HTTP.
