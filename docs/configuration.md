@@ -24,6 +24,9 @@ Messages never repeat a static token. They name the entry or the line instead. T
 repeat the path in `RELAY_STATIC_TOKENS_FILE` or a URL, because a secret pasted into the wrong
 variable, or a URL with a password, would end up in the system journal.
 
+Problems and warnings go to standard error even when logging is off (`RELAY_LOG=off`), and a
+relay with a problem exits with status 1.
+
 A variable that starts with `RELAY_` and is not on this page is reported as a warning, with the
 closest known name: `"RELAY_AUTHH" is not a setting of the relay and is ignored. Did you mean
 RELAY_AUTH?` It is a warning and not an error because Kubernetes sets variables such as
@@ -44,7 +47,7 @@ The relay needs exactly one source for its certificate: ACME, or certificate fil
 |---|---|---|
 | `RELAY_LISTEN_ADDR` | `:443` | Address of the main listener, as `host:port`. The host may be empty for all interfaces. The port is a number from 0 to 65535, digits only. |
 | `RELAY_PUBLIC_NAME` | none | The DNS name clients use for the relay, such as `relay.example.com`. No scheme, port or path, and not an IP address. One dot at the end is dropped. Required when `RELAY_AUTH` includes `privacypass`, because tokens are bound to this name, and when `RELAY_ACME` is on, because the certificate is issued for it. There is no default: set your own name. |
-| `RELAY_TLS_CERT_FILE` | none | Path of the certificate chain in PEM. Set it together with `RELAY_TLS_KEY_FILE`. |
+| `RELAY_TLS_CERT_FILE` | none | Path of the certificate chain in PEM. Set it together with `RELAY_TLS_KEY_FILE`. The relay reads both files once, at startup: restart it after you renew them. |
 | `RELAY_TLS_KEY_FILE` | none | Path of the private key in PEM. Set it together with `RELAY_TLS_CERT_FILE`. |
 | `RELAY_ACME` | `false` | Get and renew a certificate for `RELAY_PUBLIC_NAME` with ACME. Cannot be combined with the certificate files. |
 | `RELAY_ACME_EMAIL` | none | Optional contact address for the ACME account. A plain address, no display name. |
@@ -100,6 +103,12 @@ Keep at least one of the two unless only people you trust can reach the relay.
 | `RELAY_MAX_TUNNELS` | `4096` | Tunnels open at once, for all clients. At least 1. |
 
 Every duration must be at least `1ms`. `500us` is refused.
+
+The relay also caps connections in any state, such as TLS handshakes and issuance requests: four
+per tunnel slot, so `4 × RELAY_MAX_TUNNELS` in all and `4 × RELAY_MAX_TUNNELS_PER_CLIENT` per
+client. Each open tunnel uses two file descriptors, one to the client and one to the image host,
+and every other connection one. With the defaults that is up to about 20,500, so raise the open
+file limit to at least 32768. The systemd unit and the compose file set 65536.
 
 ## Destination rules
 

@@ -145,7 +145,8 @@ relay's user must be able to read them:
 - systemd: use the `LoadCredential=` lines in the unit. They are commented out, with the paths
   to put in the env file.
 
-Restart the relay after you renew the files.
+The relay reads the files once, at startup. Restart it after you renew them, for example from
+a certbot deploy hook: `systemctl restart otus-relay` or `docker compose restart relay`.
 
 ## DNS and firewall
 
@@ -312,6 +313,29 @@ The relay logs nothing by default. Set `RELAY_LOG=error` to see problems, and re
 `journalctl -u otus-relay` or `docker compose logs relay`. At every level the relay keeps client
 addresses, destination hosts, tokens and per-tunnel records out of its logs.
 
+## Commands
+
+`otus-relay` with no arguments runs the relay. The other commands read the same `RELAY_`
+settings, so run them with the relay's environment (`docker compose exec relay ...`, or
+`systemd-run` as in [the key mirror](#the-key-mirror) section):
+
+| Command | What it does |
+|---|---|
+| `otus-relay` or `otus-relay serve` | Runs the relay until it gets `SIGINT` or `SIGTERM`, then gives open tunnels `RELAY_SHUTDOWN_TIMEOUT` to finish. A second signal stops it at once. |
+| `otus-relay healthcheck` | Exits 0 when the local relay answers `/healthz` with `200`, else 1. See [Check that it works](#check-that-it-works). |
+| `otus-relay keys mirror` | Prints the [key mirror](#the-key-mirror) document. Read-only, safe while the relay runs. Needs `privacypass` in `RELAY_AUTH` and a relay that started once. |
+| `otus-relay version` | Prints the version. |
+| `otus-relay help` | Lists the commands. |
+
+Exit status: 0 for success, 1 for a failure (including a bad setting), 2 for an unknown command.
+
+## Open files
+
+Each tunnel holds two sockets. Give the relay an open file limit of at least 32768. The systemd
+unit sets `LimitNOFILE=65536` and the compose file sets `ulimits: nofile` to 65536. If you run the
+binary another way, raise the limit there; with too few, the relay cannot accept new connections under load.
+[Configuration](configuration.md#tunnel-limits) has the numbers.
+
 ## Upgrades
 
 Releases are listed on [GitHub](https://github.com/otus-foss/relay-server/releases). Read the
@@ -420,6 +444,17 @@ curl --silent --show-error https://relay.example.com/healthz
 ```
 
 prints `ok` when the relay accepts tunnels.
+
+On the server itself, `otus-relay healthcheck` asks the running relay the same question, with the
+same settings, and exits with status 0 when it answers. It connects to the port of
+`RELAY_LISTEN_ADDR` on 127.0.0.1 (or on the listen address, if that is a single address) and does
+not check the certificate, so it also works before an ACME certificate is trusted. The container
+image runs it as its Docker `HEALTHCHECK`; `docker compose ps` shows the result. Under systemd:
+
+```sh
+sudo systemd-run --pipe --quiet -p EnvironmentFile=/etc/otus-relay/env \
+  /usr/local/bin/otus-relay healthcheck && echo healthy
+```
 
 With a static token you can open a tunnel with curl. This fetches a page through the relay and
 prints `200`:
