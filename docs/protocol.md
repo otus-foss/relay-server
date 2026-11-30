@@ -109,7 +109,7 @@ is both the issuer and the origin.
 
 **Challenge.** Tokens are fetched in advance, so the challenge is fixed per relay and key:
 
-- `issuer_name` = the relay's public host name (`RELAY_PUBLIC_NAME`), e.g. `relay.otus.example`;
+- `issuer_name` = the relay's public host name (`RELAY_PUBLIC_NAME`), e.g. `relay.otusfoss.com` (the default Otus relay);
 - `redemption_context` = empty;
 - `origin_info` = the same host name.
 
@@ -127,8 +127,9 @@ authenticator (256)`, base64url without padding in the header. The relay checks 
 RSA-PSS signature, and that the nonce was never spent under that key. One token opens one tunnel.
 
 **Double spending.** The relay records spent nonces per key until that key retires. Single-node
-relays keep them in a local append-only store that survives restarts. A token is spent once its
-`200` is sent, and also when the upstream dial fails after the token was accepted.
+relays keep them in a local append-only store that survives restarts. A token is spent when the
+relay accepts it, right before the dial, and is never refunded: a later `403`, `502` or `504` from
+the dial still spends it. Port and concurrency checks run before the token is looked at.
 
 **Issuer directory.** `GET /.well-known/private-token-issuer-directory`, as in
 [RFC 9578 section 4](https://www.rfc-editor.org/rfc/rfc9578#section-4):
