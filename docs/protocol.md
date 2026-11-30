@@ -122,7 +122,7 @@ Proxy-Authenticate: PrivateToken challenge="<base64url TokenChallenge>", token-k
 with one header per current key, per [RFC 9577](https://www.rfc-editor.org/rfc/rfc9577).
 
 Base64url values in these headers follow RFC 9577 and carry padding when their length needs it.
-Tokens (354 bytes) and keys (294 bytes) never need it; the TokenChallenge usually does (for
+Tokens (354 bytes) and keys (342 bytes) never need it; the TokenChallenge usually does (for
 `relay.otusfoss.com` it ends in `==`). Clients decode with or without padding.
 
 **Token.** `token_type (2) || nonce (32) || challenge_digest (32) || token_key_id (32) ||
