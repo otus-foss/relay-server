@@ -46,6 +46,7 @@ const (
 	DefaultMaxDials         = 256
 	DefaultMaxTunnels       = 4096
 	DefaultMaxConns         = 4 * DefaultMaxTunnels
+	DefaultPerClientConns   = 4 * DefaultPerClientTunnels
 	DefaultRetryAfter       = time.Second
 	// lingerTimeout is how long an error response waits for the client to close, so that
 	// closing with unread input does not reset the connection before the client reads the
@@ -106,6 +107,9 @@ type Config struct {
 	// MaxConns is the most connections the server holds at once, in any state. Further
 	// connections are closed right after accept.
 	MaxConns int
+	// PerClientConns is the most connections one client (IPv4 address or IPv6 /56) holds at
+	// once, in any state, so one client cannot fill MaxConns with idle handshakes.
+	PerClientConns int
 	// RetryAfter is sent with 429, rounded up to whole seconds.
 	RetryAfter time.Duration
 }
@@ -133,6 +137,7 @@ func (c *Config) setDefaults() {
 	setInt(&c.MaxDials, DefaultMaxDials)
 	setInt(&c.MaxTunnels, DefaultMaxTunnels)
 	setInt(&c.MaxConns, DefaultMaxConns)
+	setInt(&c.PerClientConns, DefaultPerClientConns)
 	if c.MaxBodyBytes <= 0 {
 		c.MaxBodyBytes = DefaultMaxBodyBytes
 	}
@@ -155,6 +160,7 @@ type Server struct {
 	cfg       Config
 	m         *counters
 	perClient clientLimiter
+	connsPer  clientLimiter
 	tunnels   gate
 	dials     gate
 
@@ -183,6 +189,7 @@ func New(cfg Config) (*Server, error) {
 		cfg:       cfg,
 		m:         newCounters(cfg.Metrics),
 		perClient: clientLimiter{max: cfg.PerClientTunnels, n: map[clientkey.Key]int{}},
+		connsPer:  clientLimiter{max: cfg.PerClientConns, n: map[clientkey.Key]int{}},
 		tunnels:   gate{max: int64(cfg.MaxTunnels)},
 		dials:     gate{max: int64(cfg.MaxDials)},
 		ctx:       ctx,
@@ -289,9 +296,14 @@ func (s *Server) trackListener(l net.Listener, add bool) bool {
 // trackConn registers c and adds it to the wait group, under the same lock Shutdown uses to set
 // closing, so no Add can race with Shutdown's Wait.
 func (s *Server) trackConn(c net.Conn) bool {
+	key := s.clientKey(c)
+	if !s.connsPer.acquire(key) {
+		return false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closing || len(s.conns) >= s.cfg.MaxConns {
+		s.connsPer.release(key)
 		return false
 	}
 	s.conns[c] = struct{}{}
@@ -303,6 +315,7 @@ func (s *Server) untrackConn(c net.Conn) {
 	s.mu.Lock()
 	delete(s.conns, c)
 	s.mu.Unlock()
+	s.connsPer.release(s.clientKey(c))
 }
 
 // recoverPanic stops a panic from taking down the relay. It logs a fixed message only: the panic
@@ -431,6 +444,9 @@ func (s *Server) connect(c net.Conn, clientR io.Reader, req *Request) {
 // open takes the tunnel's limit slots, then authenticates and dials. On success it returns the
 // upstream connection and a function that frees the per-client and global tunnel slots; on
 // failure it returns the status and reason with every slot already freed.
+//
+// Slots are freed with defer, so a panic in the authenticator or the dialer (recovered by
+// serveConn) cannot leak them.
 func (s *Server) open(c net.Conn, req *Request, host string) (net.Conn, func(), int, string) {
 	if s.isClosing() {
 		return nil, nil, http.StatusServiceUnavailable, reasonOverloaded
@@ -447,16 +463,23 @@ func (s *Server) open(c net.Conn, req *Request, host string) (net.Conn, func(), 
 		s.tunnels.release()
 		s.perClient.release(key)
 	}
+	opened := false
+	defer func() {
+		if !opened {
+			release()
+		}
+	}()
 	if !s.dials.acquire() {
-		release()
 		return nil, nil, http.StatusServiceUnavailable, reasonOverloaded
 	}
-	up, status, reason := s.authAndDial(req, host)
-	s.dials.release()
+	up, status, reason := func() (net.Conn, int, string) {
+		defer s.dials.release()
+		return s.authAndDial(req, host)
+	}()
 	if up == nil {
-		release()
 		return nil, nil, status, reason
 	}
+	opened = true
 	return up, release, status, reason
 }
 
@@ -485,7 +508,8 @@ func (s *Server) authAndDial(req *Request, host string) (net.Conn, int, string) 
 func (s *Server) clientKey(c net.Conn) clientkey.Key {
 	addr, ok := clientkey.AddrOf(c.RemoteAddr())
 	if !ok {
-		// No address (an in-memory pipe in tests): everyone shares one bucket.
+		// No IP address: only possible with a non-TCP listener, which the relay never uses in
+		// production (tests use in-memory pipes). Everyone on such a listener shares one bucket.
 		return clientkey.Key{}
 	}
 	return s.cfg.Keyer.Key(addr)

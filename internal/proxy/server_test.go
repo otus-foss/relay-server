@@ -1056,6 +1056,57 @@ func TestShutdown(t *testing.T) {
 	})
 }
 
+func TestPanicInAuthOrDialReleasesSlots(t *testing.T) {
+	for _, where := range []string{"auth", "dial"} {
+		t.Run(where, func(t *testing.T) {
+			var panicked atomic.Bool
+			e := newEnv(t, withConfig(func(c *Config) {
+				c.MaxDials = 1
+				c.PerClientTunnels = 1
+				c.MaxTunnels = 1
+				if where == "auth" {
+					inner := c.Auth
+					c.Auth = authFunc(func(ctx context.Context, v string) error {
+						if panicked.CompareAndSwap(false, true) {
+							panic("auth exploded")
+						}
+						return inner.Authenticate(ctx, v)
+					})
+				} else {
+					inner := c.Dialer
+					c.Dialer = dialFunc(func(ctx context.Context, host string) (net.Conn, error) {
+						if panicked.CompareAndSwap(false, true) {
+							panic("dial exploded")
+						}
+						return inner.Dial(ctx, host)
+					})
+				}
+			}))
+			_, c, br := e.do(authed("img.test:443"))
+			expectClosed(t, br, c, 2*time.Second)
+			eventually(t, "panic counted", func() bool { return e.count("relay_panics_total", "", "") == 1 })
+			if head, _, _ := e.do(authed("img.test:443")); !strings.HasPrefix(head, "HTTP/1.1 200 ") {
+				t.Errorf("after panic: %q", head)
+			}
+		})
+	}
+}
+
+func TestPerClientConns(t *testing.T) {
+	e := newEnv(t, plain, withConfig(func(c *Config) { c.PerClientConns = 1 }))
+	first := e.dial()
+	_, _ = io.WriteString(first, "CONNECT img")
+	eventually(t, "conn tracked", func() bool { return e.count("relay_connections_total", "", "") == 1 })
+	second := e.dial()
+	expectClosed(t, second, second, 2*time.Second)
+	_ = first.Close()
+	// The slot comes back once the first connection is gone.
+	eventually(t, "slot released", func() bool {
+		head, _, _ := e.do(authed("img.test:443"))
+		return strings.HasPrefix(head, "HTTP/1.1 200 ")
+	})
+}
+
 func TestMaxConns(t *testing.T) {
 	e := newEnv(t, plain, withConfig(func(c *Config) { c.MaxConns = 1 }))
 	first := e.dial()
