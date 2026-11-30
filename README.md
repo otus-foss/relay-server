@@ -12,6 +12,7 @@ repository.
 - [Configuration](docs/configuration.md): every setting.
 - [Threat model](docs/threat-model.md): what the relay hides, from whom, and what it does not.
 - [Protocol](docs/protocol.md): the contract between the app and a relay.
+- [Releasing](docs/releasing.md): for maintainers, how releases are made and signed.
 
 ## License
 

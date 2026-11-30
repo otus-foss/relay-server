@@ -24,7 +24,7 @@ sees your address. Do not expect what Tor gives.
 | **Image host** | No. It sees the relay's address. | Yes | Yes | Yes, of the background fetch. |
 | **Relay operator** | Yes | Yes, name and port | No | Yes |
 | **Your network** (ISP, Wi-Fi) | Yes | No. It sees a TLS connection to the relay. | No | Yes |
-| **The relay's network** | No | Yes, from the address and the TLS handshake | No | Yes |
+| **The relay's network** (its hosting provider and the networks upstream) | Yes. It sees the source address of every connection to the relay. | Yes, from the address and the TLS handshake | No | Yes |
 | **Otus** | Only as operator of the default relay | Only as operator | No | Only as operator |
 
 Why the relay cannot see more: after `CONNECT`, the app runs its own TLS session with the image
@@ -32,6 +32,11 @@ host inside the tunnel and checks the host's certificate. The relay copies encry
 cannot read or change a URL, a header, a cookie or an image, and it cannot pretend to be the
 image host. It can only drop or delay a tunnel. The relay never receives your mail, your
 address book, your mailbox password or your email address.
+
+The relay's hosting provider and the networks upstream of it see both sides of the relay: the
+source address of each connection to the relay, and the image host of each connection the relay
+makes. They can link the two by timing and size, without the operator's help or knowledge. The
+relay cannot prevent this. Choosing a relay means choosing its operator and where it is hosted.
 
 Otus makes the app and runs the default relay, `relay.otusfoss.com`. As operator of that relay,
 Otus sees what every relay operator sees. If you do not want to trust Otus with that, run your
@@ -101,21 +106,35 @@ you know, where the operator knows the users anyway.
 A dishonest relay could hand each user a different signing key. Every token would then carry
 its user's key, and the tokens would be name tags again. This is the key consistency attack.
 
-Three defences:
+The app refuses a key directory with more than 3 keys, which is what an honest rotation needs,
+and it remembers the keys it has seen. That alone does not stop the attack. A relay can serve
+each client its own small directory, and no client ever sees more than 3 keys.
 
-- The app refuses a key directory with more than 3 keys, which is what an honest rotation
-  needs, and it remembers the keys it has seen.
-- An operator can publish its key list a second time at an independent place, the key mirror.
-  For the Otus relay that is a file in a public GitHub repository, with a public history. The
-  app fetches the mirror **through a tunnel of the same relay**. The fetch hides the user from
-  the mirror's host, and the relay cannot change the answer, because the tunnel carries TLS to
-  that host.
+The defence is the key mirror. An operator publishes its key list a second time at an
+independent place. For the Otus relay that is a file in a public GitHub repository, with a
+public history. The mirror makes the key list public and auditable: anyone can fetch it and
+compare it with what the relay serves them. The app does that comparison for every user:
+
+- The app fetches the mirror **through a tunnel of the same relay**. The fetch hides the user
+  from the mirror's host, and the relay cannot change the answer, because the tunnel carries
+  TLS to that host.
 - If the relay's directory names a key that the mirror does not, the app stops using the relay
   and says so.
+- The app refuses a mirror listing more than 3 keys, and keeps using only keys it has already
+  confirmed while the mirror cannot be fetched. So a relay gains nothing by blocking the fetch,
+  and nothing by publishing a long list.
 
-Limits: a relay without a mirror gets no such check. That is the normal case for a self-hosted
-relay, where you are the operator. The mirror's host has to be honest too, or at least not work
-together with the relay.
+What this does and does not prove:
+
+- The operator writes the mirror. It is a public statement, not a proof of honesty, and nothing
+  on the relay limits what the operator writes there. The limit is the app's: at most 3 keys,
+  the same list for everyone, and a history that shows every change.
+- It bounds the attack and does not end it. A dishonest relay could still issue tokens under
+  each of the keys in its mirror at once, and so sort its users into up to 3 groups. That is
+  far from one name tag per user, and it is not nothing.
+- A relay without a mirror gets no such check. That is the normal case for a self-hosted
+  relay, where you are the operator.
+- The mirror's host has to be honest too, or at least not work together with the relay.
 
 ## What senders see: false opens
 
@@ -150,13 +169,20 @@ refuses these:
   answer cannot be swapped between check and use.
 - It refuses loopback, private, link-local, carrier NAT, multicast and reserved ranges, IPv6
   forms that wrap such an IPv4 address, and cloud metadata addresses. An operator's allow list
-  cannot open the metadata addresses.
-- It refuses its own addresses, and any ranges the operator adds.
+  is for test networks: it takes loopback and private ranges only, and cannot open the
+  metadata addresses.
+- It refuses its own addresses, and any ranges the operator adds. In a container, and behind
+  NAT, the relay cannot see its public addresses, and the operator has to name them.
+- One gap the operator has to close: a NAT64 gateway with a network-specific prefix. The relay
+  cannot tell such an address from a public IPv6 address. The operator adds the prefix to the
+  deny list.
 
 **Reaching outward (open proxy).** A client could use the relay to hide while it attacks
 others, or as a free VPN. The relay narrows what a tunnel is good for:
 
-- Every tunnel needs a token, checked before any DNS lookup or connection.
+- Every tunnel needs a token, checked before any DNS lookup or connection. The relay refuses
+  to start without authentication, or without TLS, on a listener that is not loopback, unless
+  the operator overrides that for a closed test network.
 - Port 443 only.
 - After `200`, the client's first bytes must be a TLS handshake. SSH, plain HTTP and most VPN
   protocols end there.
@@ -177,7 +203,8 @@ expect some misuse and the abuse reports that follow, and should keep the limits
   cannot prevent this. A second hop run by someone independent could, and is not part of this
   release.
 - **Traffic size and timing are visible.** Tunnels are not padded. Someone who watches both
-  sides of the relay can match connections by time and size.
+  sides of the relay can match connections by time and size. The relay's hosting provider is
+  always in that position.
 - **The relay is a single place to watch.** It sees the image hosts of all its users. It can be
   hacked, or its operator can be ordered to record. Whoever controls it sees what the operator
   sees, and no more: never content.
