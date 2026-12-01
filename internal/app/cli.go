@@ -3,12 +3,16 @@ package app
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -33,10 +37,12 @@ environment variables; docs/configuration.md lists them.
 
 Commands:
   serve          Run the relay. The default when no command is given.
-  healthcheck    Ask the relay running on this machine for /healthz, with the same settings.
+  healthcheck    Ask the relay running on this machine for /healthz. Reads only
+                 RELAY_LISTEN_ADDR, RELAY_PUBLIC_NAME and RELAY_UNSAFE_PLAINTEXT.
                  Exit status 0 when it answers 200, else 1.
-  keys mirror    Print the key mirror document for the keys in RELAY_KEY_DIR (Privacy Pass).
-                 Reads only RELAY_KEY_DIR, RELAY_KEY_ROTATION and RELAY_BATCH_MAX.
+  keys mirror    Print the key mirror document (Privacy Pass): the file the relay keeps in
+                 RELAY_KEY_DIR, or, without it, one computed from the keys there with
+                 RELAY_KEY_ROTATION and RELAY_BATCH_MAX. Reads only these three settings.
                  Read-only; works while the relay runs.
   version        Print the version.
   help           Print this help.
@@ -92,15 +98,13 @@ func usageError(env Env, msg string) int {
 	return ExitUsage
 }
 
-// loadConfig reads the configuration. It prints the warnings to stderr, unless quiet is set and
-// the configuration is valid, then every problem, one per line. With an invalid configuration
-// the warnings are the hints about unknown variables, which often explain a missing setting.
-func loadConfig(env Env, quiet bool) (*config.Config, bool) {
+// loadConfig reads the configuration. It prints the warnings to stderr, then every problem, one
+// per line. With an invalid configuration the warnings are the hints about unknown variables,
+// which often explain a missing setting.
+func loadConfig(env Env) (*config.Config, bool) {
 	cfg, warnings, err := config.LoadEnviron(env.Environ)
-	if err != nil || !quiet {
-		for _, w := range warnings {
-			_, _ = fmt.Fprintln(env.Stderr, "otus-relay: warning: "+w)
-		}
+	for _, w := range warnings {
+		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: warning: "+w)
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(env.Stderr, err)
@@ -111,27 +115,33 @@ func loadConfig(env Env, quiet bool) (*config.Config, bool) {
 }
 
 func serve(ctx context.Context, env Env) int {
-	cfg, ok := loadConfig(env, false)
+	cfg, ok := loadConfig(env)
 	if !ok {
 		return ExitError
 	}
 	if err := Run(ctx, cfg, env.Stderr, Options{Version: env.Version}); err != nil {
-		_, _ = fmt.Fprintln(env.Stderr, "otus-relay:", err)
+		// With logging on, Run has logged the error already.
+		if _, on := cfg.LogLevel.Slog(); !on {
+			_, _ = fmt.Fprintln(env.Stderr, "otus-relay:", err)
+		}
 		return ExitError
 	}
 	return ExitOK
 }
 
-// healthcheck keeps quiet about warnings of a valid configuration: Docker runs it every 30
-// seconds and keeps its output, and serve has printed them once already.
+// healthcheck reads only the settings it needs, so it runs where the rest cannot be read, such as
+// a transient systemd unit without the service's credentials. It prints no warnings: Docker runs
+// it every 30 seconds and keeps its output, and serve has printed them once already.
 func healthcheck(ctx context.Context, env Env) int {
-	cfg, ok := loadConfig(env, true)
-	if !ok {
+	h, err := config.HealthFromEnv(environGetenv(env.Environ))
+	if err != nil {
+		_, _ = fmt.Fprintln(env.Stderr, err)
+		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: healthcheck: the settings are not valid; docs/configuration.md lists them")
 		return ExitError
 	}
 	ctx, cancel := context.WithTimeout(ctx, HealthcheckTimeout)
 	defer cancel()
-	if err := checkHealth(ctx, cfg); err != nil {
+	if err := checkHealth(ctx, h); err != nil {
 		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: healthcheck:", err)
 		return ExitError
 	}
@@ -139,20 +149,26 @@ func healthcheck(ctx context.Context, env Env) int {
 }
 
 // healthURL returns the /healthz URL of the main listener on this machine: the listen host, or
-// 127.0.0.1 when the relay listens on all interfaces.
-func healthURL(cfg *config.Config) (string, error) {
-	host, port, err := net.SplitHostPort(cfg.ListenAddr)
+// loopback when the relay listens on all interfaces (::1 for [::], else 127.0.0.1).
+func healthURL(h config.HealthSettings) (string, error) {
+	host, port, err := net.SplitHostPort(h.ListenAddr)
 	if err != nil {
 		return "", err
 	}
 	if port == "0" {
 		return "", errors.New("RELAY_LISTEN_ADDR has port 0, so the port is not known")
 	}
-	if a, err := netip.ParseAddr(host); host == "" || (err == nil && a.IsUnspecified()) {
+	a, err := netip.ParseAddr(host)
+	switch {
+	case host == "":
+		host = "127.0.0.1"
+	case err == nil && a.IsUnspecified() && a.Is6():
+		host = "::1"
+	case err == nil && a.IsUnspecified():
 		host = "127.0.0.1"
 	}
 	scheme := "https"
-	if cfg.UnsafePlaintext {
+	if h.UnsafePlaintext {
 		scheme = "http"
 	}
 	return scheme + "://" + net.JoinHostPort(host, port) + HealthPath, nil
@@ -162,15 +178,15 @@ func healthURL(cfg *config.Config) (string, error) {
 // listener, so it skips certificate checks: the certificate may come from ACME staging, or not
 // be issued yet for an IP address. It sends RELAY_PUBLIC_NAME as the server name, so ACME mode
 // finds its certificate.
-func checkHealth(ctx context.Context, cfg *config.Config) error {
-	u, err := healthURL(cfg)
+func checkHealth(ctx context.Context, h config.HealthSettings) error {
+	u, err := healthURL(h)
 	if err != nil {
 		return err
 	}
 	tr := &http.Transport{
 		Proxy: nil, // never through an HTTP(S)_PROXY from the environment
 		TLSClientConfig: &tls.Config{
-			ServerName:         cfg.PublicName,
+			ServerName:         h.PublicName,
 			InsecureSkipVerify: true, //nolint:gosec // liveness probe of the relay's own local listener, see above
 			MinVersion:         tls.VersionTLS12,
 			NextProtos:         []string{"http/1.1"},
@@ -195,22 +211,48 @@ func checkHealth(ctx context.Context, cfg *config.Config) error {
 	return nil
 }
 
-// keysMirror prints the key mirror document. It reads RELAY_KEY_DIR, RELAY_KEY_ROTATION and
-// RELAY_BATCH_MAX and nothing else, so it works next to a running relay in a shell without the
-// relay's other settings, such as a static tokens file only the service can read.
+// keysMirror prints the key mirror document: the file the relay keeps in RELAY_KEY_DIR, which it
+// computes with its own settings, or, for a key dir without it (a relay that has not run this
+// version yet), a document computed here with RELAY_KEY_ROTATION and RELAY_BATCH_MAX. It reads these three variables and nothing else, so it
+// works next to a running relay in a shell without the relay's other settings, such as a static
+// tokens file only the service can read. Stderr says which source it used.
 func keysMirror(env Env) int {
-	m, err := config.MirrorFromEnv(environGetenv(env.Environ))
+	getenv := environGetenv(env.Environ)
+	m, err := config.MirrorFromEnv(getenv)
 	if err != nil {
 		_, _ = fmt.Fprintln(env.Stderr, err)
 		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: keys mirror: the settings are not valid; docs/configuration.md lists them")
 		return ExitError
 	}
-	doc, err := privacypass.ExportMirror(privacypass.Config{
-		KeyDir:   m.KeyDir,
-		Rotation: m.KeyRotation,
-		BatchMax: m.BatchMax,
-	})
-	if err != nil {
+	path := filepath.Join(m.KeyDir, privacypass.MirrorFileName)
+	doc, err := os.ReadFile(path) //nolint:gosec // a fixed name in the configured key dir
+	switch {
+	case err == nil:
+		var d privacypass.Directory
+		if err := json.Unmarshal(doc, &d); err != nil || len(d.TokenKeys) == 0 {
+			_, _ = fmt.Fprintf(env.Stderr, "otus-relay: keys mirror: %s is not a key mirror document; "+
+				"restart the relay to write it again\n", path)
+			return ExitError
+		}
+		_, _ = fmt.Fprintf(env.Stderr, "otus-relay: keys mirror: printing %s, which the relay keeps "+
+			"up to date with its own settings\n", path)
+	case errors.Is(err, fs.ErrNotExist):
+		doc, err = privacypass.ExportMirror(privacypass.Config{
+			KeyDir:   m.KeyDir,
+			Rotation: m.KeyRotation,
+			BatchMax: m.BatchMax,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintln(env.Stderr, "otus-relay: keys mirror:", err)
+			return ExitError
+		}
+		how := "as set here"
+		if strings.TrimSpace(getenv("RELAY_KEY_ROTATION")) == "" {
+			how = "the default, as RELAY_KEY_ROTATION is not set here; set it as for the relay"
+		}
+		_, _ = fmt.Fprintf(env.Stderr, "otus-relay: keys mirror: %s is missing, so the document was computed "+
+			"from the keys with RELAY_KEY_ROTATION=%s (%s)\n", path, m.KeyRotation, how)
+	default:
 		_, _ = fmt.Fprintln(env.Stderr, "otus-relay: keys mirror:", err)
 		return ExitError
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -87,7 +88,7 @@ func TestBadConfigIsReported(t *testing.T) {
 		"RELAY_LOG":           "off",
 		"RELAY_AUTHH":         "static",
 	}
-	for _, cmd := range [][]string{nil, {"serve"}, {"healthcheck"}} {
+	for _, cmd := range [][]string{nil, {"serve"}} {
 		code, _, stderr := run(env, cmd...)
 		if code != ExitError {
 			t.Errorf("%v: exit %d, want %d", cmd, code, ExitError)
@@ -103,6 +104,19 @@ func TestBadConfigIsReported(t *testing.T) {
 		if strings.Contains(stderr, "short-secret") {
 			t.Errorf("%v: stderr repeats the token", cmd)
 		}
+	}
+
+	// healthcheck reads only its three settings: the bad ones above, and a tokens file it cannot
+	// read, do not matter. Nothing listens on port 1, so the probe itself fails.
+	env["RELAY_STATIC_TOKENS_FILE"] = filepath.Join(t.TempDir(), "unreadable")
+	env["RELAY_LISTEN_ADDR"] = "127.0.0.1:1"
+	code, _, stderr := run(env, "healthcheck")
+	if code != ExitError || !strings.HasPrefix(stderr, "otus-relay: healthcheck: ") || strings.Contains(stderr, "RELAY_STATIC_TOKENS") {
+		t.Errorf("healthcheck: exit %d, stderr %q", code, stderr)
+	}
+	env["RELAY_UNSAFE_PLAINTEXT"] = "maybe"
+	if code, _, stderr := run(env, "healthcheck"); code != ExitError || !strings.Contains(stderr, "RELAY_UNSAFE_PLAINTEXT: ") {
+		t.Errorf("healthcheck with a bad setting: exit %d, stderr %q", code, stderr)
 	}
 }
 
@@ -142,10 +156,46 @@ func TestKeysMirror(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	code, stdout, stderr := run(map[string]string{"RELAY_KEY_DIR": dir, "RELAY_KEY_ROTATION": "96h", "RELAY_BATCH_MAX": "7"}, "keys", "mirror")
+	// The relay wrote the mirror file with its own settings; the command prints it, whatever
+	// rotation its own shell has.
+	file, err := os.ReadFile(filepath.Join(dir, privacypass.MirrorFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, menv := range []map[string]string{
+		{"RELAY_KEY_DIR": dir},
+		{"RELAY_KEY_DIR": dir, "RELAY_KEY_ROTATION": "100h"},
+	} {
+		code, stdout, stderr := run(menv, "keys", "mirror")
+		if code != ExitOK || stdout != string(file) || !strings.Contains(stderr, "printing "+filepath.Join(dir, "mirror.json")) {
+			t.Errorf("%v: exit %d, %q, %q", menv, code, stdout, stderr)
+		}
+	}
 	var doc privacypass.Directory
-	if code != ExitOK || json.Unmarshal([]byte(stdout), &doc) != nil || len(doc.TokenKeys) == 0 || doc.BatchMax != 7 {
-		t.Errorf("mirror after a start: exit %d, %q, %q", code, stdout, stderr)
+	if json.Unmarshal(file, &doc) != nil || len(doc.TokenKeys) == 0 || doc.BatchMax != 7 {
+		t.Errorf("mirror file: %s", file)
+	}
+
+	// Without the file (a key dir from an older relay), the document is computed with the
+	// rotation of this shell, and stderr says which.
+	if err := os.Remove(filepath.Join(dir, privacypass.MirrorFileName)); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := run(map[string]string{"RELAY_KEY_DIR": dir, "RELAY_KEY_ROTATION": "96h", "RELAY_BATCH_MAX": "7"}, "keys", "mirror")
+	if code != ExitOK || stdout != string(file) || !strings.Contains(stderr, "is missing") || !strings.Contains(stderr, "RELAY_KEY_ROTATION=96h0m0s (as set here)") {
+		t.Errorf("computed mirror: exit %d, %q, %q", code, stdout, stderr)
+	}
+	code, _, stderr = run(map[string]string{"RELAY_KEY_DIR": dir, "RELAY_BATCH_MAX": "7"}, "keys", "mirror")
+	if code != ExitOK || !strings.Contains(stderr, "RELAY_KEY_ROTATION=720h0m0s (the default") {
+		t.Errorf("computed mirror with the default rotation: exit %d, %q", code, stderr)
+	}
+
+	// A file that is not a mirror document is an error, not printed.
+	if err := os.WriteFile(filepath.Join(dir, privacypass.MirrorFileName), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, stdout, stderr := run(map[string]string{"RELAY_KEY_DIR": dir}, "keys", "mirror"); code != ExitError || stdout != "" || !strings.Contains(stderr, "is not a key mirror document") {
+		t.Errorf("bad mirror file: exit %d, %q, %q", code, stdout, stderr)
 	}
 }
 
@@ -403,7 +453,9 @@ func TestServerTLS(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "acme")
 	cfg := &config.Config{ACME: true, PublicName: "relay.example.com", ACMECacheDir: dir,
 		ACMEDirectoryURL: "https://acme.invalid/directory"}
-	tc, err := serverTLS(cfg)
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, nil))
+	tc, err := serverTLS(t.Context(), cfg, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -413,10 +465,23 @@ func TestServerTLS(t *testing.T) {
 	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
 		t.Errorf("ACME cache dir: %v, %v", fi, err)
 	}
-	if _, err := serverTLS(&config.Config{}); err == nil {
+	if logs.Len() != 0 {
+		t.Errorf("warnings for a closed cache dir: %s", logs.String())
+	}
+	// An existing cache dir open to others keeps its mode, with a warning.
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serverTLS(t.Context(), cfg, logger); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(logs.String(), "RELAY_ACME_CACHE_DIR is accessible to group or others") {
+		t.Errorf("no warning for an open cache dir: %q", logs.String())
+	}
+	if _, err := serverTLS(t.Context(), &config.Config{}, logger); err == nil {
 		t.Error("no TLS source was accepted")
 	}
-	if tc, err := serverTLS(&config.Config{UnsafePlaintext: true}); tc != nil || err != nil {
+	if tc, err := serverTLS(t.Context(), &config.Config{UnsafePlaintext: true}, logger); tc != nil || err != nil {
 		t.Errorf("plaintext: %v, %v", tc, err)
 	}
 }
@@ -425,23 +490,23 @@ func TestHealthURL(t *testing.T) {
 	for addr, want := range map[string]string{
 		":443":            "https://127.0.0.1:443/healthz",
 		"0.0.0.0:8443":    "https://127.0.0.1:8443/healthz",
-		"[::]:443":        "https://127.0.0.1:443/healthz",
+		"[::]:443":        "https://[::1]:443/healthz",
 		"192.0.2.7:443":   "https://192.0.2.7:443/healthz",
 		"[2001:db8::1]:1": "https://[2001:db8::1]:1/healthz",
 		"localhost:443":   "https://localhost:443/healthz",
 	} {
-		got, err := healthURL(&config.Config{ListenAddr: addr})
+		got, err := healthURL(config.HealthSettings{ListenAddr: addr})
 		if err != nil || got != want {
 			t.Errorf("%s: %q, %v; want %q", addr, got, err, want)
 		}
 	}
-	if got, _ := healthURL(&config.Config{ListenAddr: ":8080", UnsafePlaintext: true}); got != "http://127.0.0.1:8080/healthz" {
+	if got, _ := healthURL(config.HealthSettings{ListenAddr: ":8080", UnsafePlaintext: true}); got != "http://127.0.0.1:8080/healthz" {
 		t.Errorf("plaintext: %q", got)
 	}
-	if _, err := healthURL(&config.Config{ListenAddr: ":0"}); err == nil {
+	if _, err := healthURL(config.HealthSettings{ListenAddr: ":0"}); err == nil {
 		t.Error("port 0 was accepted")
 	}
-	if _, err := healthURL(&config.Config{ListenAddr: "nonsense"}); err == nil {
+	if _, err := healthURL(config.HealthSettings{ListenAddr: "nonsense"}); err == nil {
 		t.Error("a bad address was accepted")
 	}
 }
