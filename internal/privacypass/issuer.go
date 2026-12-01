@@ -1,6 +1,7 @@
 package privacypass
 
 import (
+	"bytes"
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -33,8 +34,8 @@ const (
 const (
 	DefaultBatchMax    = 100
 	DefaultPoWUsedSize = 1 << 20
-	// maxIssuancePerDay keeps hourly counts within uint32.
-	maxIssuancePerDay = 1 << 30
+	// MaxIssuancePerDay is the largest IssuancePerDay. It keeps hourly counts within uint32.
+	MaxIssuancePerDay = 1 << 30
 	// maintainEvery is how often Run checks the key schedule.
 	maintainEvery = time.Minute
 )
@@ -76,14 +77,17 @@ type Config struct {
 
 	// AllowMissingSpentStore lets the Issuer start when a key's spent-nonce store is missing,
 	// making a new empty store. Every token spent under that key before is then accepted once
-	// more. Off by default: a missing store is a startup error, and the operator should rather
-	// remove the key file (its tokens stop working) than set this.
+	// more. Off by default: a missing store is a startup error (ErrSpentStoreMissing), and the
+	// operator should rather remove the key file (its tokens stop working) than set this. It
+	// applies only to the Maintain run inside New: later runs treat a missing store as an error.
 	AllowMissingSpentStore bool
 	// AllowKeyReset lets the Issuer start over when no key on disk fits the current time: every
 	// key has retired (an outage longer than the verify window, or the clock jumped forward) or
 	// starts more than a rotation period ahead (the clock jumped back). Retired keys are then
 	// deleted and a new key issues at once. Off by default: Maintain refuses to change any key and
-	// New fails, so one run with a wrong clock cannot destroy the keys and spent stores.
+	// New fails with ErrNoKeyFits, so one run with a wrong clock cannot destroy the keys and spent
+	// stores. It applies only to the Maintain run inside New, so a clock that jumps while the
+	// relay runs never resets the keys.
 	AllowKeyReset bool
 
 	// GenerateKey makes new issuer keys. Nil means RSA-2048 with e=65537 from crypto/rand.
@@ -107,8 +111,8 @@ func (c *Config) setDefaults() error {
 	if c.PoWBits < 0 || c.PoWBits > MaxPoWBits {
 		return fmt.Errorf("privacypass: proof-of-work bits must be between 0 and %d", MaxPoWBits)
 	}
-	if c.IssuancePerDay < 0 || c.IssuancePerDay > maxIssuancePerDay {
-		return fmt.Errorf("privacypass: issuance limit must be between 0 and %d", maxIssuancePerDay)
+	if c.IssuancePerDay < 0 || c.IssuancePerDay > MaxIssuancePerDay {
+		return fmt.Errorf("privacypass: issuance limit must be between 0 and %d", MaxIssuancePerDay)
 	}
 	if c.BatchMax == 0 {
 		c.BatchMax = DefaultBatchMax
@@ -156,11 +160,13 @@ type Issuer struct {
 	m               issuerMetrics
 	handler         http.Handler
 
-	mu     sync.Mutex // serializes Maintain, MirrorDocument and Close
-	keys   []*key     // every key on disk with an open store, oldest first
-	lock   *os.File   // holds the key dir lock until Close
-	closed bool       // set by Close; nothing opens or changes keys afterwards
-	st     atomic.Pointer[state]
+	mu   sync.Mutex // serializes Maintain, MirrorDocument and Close
+	keys []*key     // every key on disk with an open store, oldest first
+	// mirrorFile is the content of MirrorFileName as last written or read, nil if unknown.
+	mirrorFile []byte
+	lock       *os.File // holds the key dir lock until Close
+	closed     bool     // set by Close; nothing opens or changes keys afterwards
+	st         atomic.Pointer[state]
 }
 
 // state is an immutable snapshot of the keys, swapped on every Maintain. Requests pick their key
@@ -285,6 +291,11 @@ func New(cfg Config) (*Issuer, error) {
 		_ = i.Close()
 		return nil, err
 	}
+	// The recovery settings are for this start only.
+	i.mu.Lock()
+	i.cfg.AllowKeyReset = false
+	i.cfg.AllowMissingSpentStore = false
+	i.mu.Unlock()
 	return i, nil
 }
 
@@ -306,21 +317,28 @@ func (i *Issuer) Run(ctx context.Context) error {
 	}
 }
 
-// errNoKeyFits is returned by Maintain when no key on disk fits the current time and
-// Config.AllowKeyReset is off.
-var errNoKeyFits = errors.New("privacypass: no key in the key dir fits the current time (every key " +
-	"has retired, or starts more than a rotation period ahead): the clock may be wrong or the relay " +
-	"was down longer than the verify window; keys are left alone. Check the clock, then allow a key " +
-	"reset (Config.AllowKeyReset) to retire them and start over")
+// Errors New and Maintain return for the two cases Config.AllowKeyReset and
+// Config.AllowMissingSpentStore recover from. Their text names no setting, so a caller can add
+// the name its operator knows (the relay's environment variables); match them with errors.Is.
+var (
+	// ErrNoKeyFits means no key on disk fits the current time and a key reset is not allowed.
+	ErrNoKeyFits = errors.New("privacypass: no key in the key dir fits the current time (every key " +
+		"has retired, or starts more than a rotation period ahead): the clock may be wrong or the relay " +
+		"was down longer than the verify window; keys are left alone")
+	// ErrSpentStoreMissing means a live key has no spent-nonce store and a missing store is not
+	// allowed. The wrapping error names the key and store files.
+	ErrSpentStoreMissing = errors.New("privacypass: a key has no spent-nonce store, so the tokens " +
+		"spent under it would be accepted again")
+)
 
 // Maintain brings the keys up to date with the schedule at the current time: it retires keys past
 // their verify window (deleting them and their stores), makes an issuing key if there is none,
 // makes the next key as soon as the current one issues, and republishes the directory. Run calls
 // it every minute.
 //
-// When keys exist but none fits the current time, it changes nothing and returns errNoKeyFits,
-// unless Config.AllowKeyReset is set. Keys starting more than one period ahead are ignored (and
-// logged once each). After Close it does nothing.
+// When keys exist but none fits the current time, it changes nothing and returns ErrNoKeyFits,
+// unless Config.AllowKeyReset is set, which only the run inside New sees. Keys starting more than
+// one period ahead are ignored (and logged once each). After Close it does nothing.
 func (i *Issuer) Maintain() error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -336,7 +354,7 @@ func (i *Issuer) Maintain() error {
 	// A wrong clock must not retire every key at once, nor bury them under keys made for it.
 	// The last snapshot stays: requests check their own time against it.
 	if len(i.keys) > 0 && len(i.sched.live(i.keys, now)) == 0 && !i.cfg.AllowKeyReset {
-		return errNoKeyFits
+		return ErrNoKeyFits
 	}
 	for _, k := range i.keys {
 		if i.sched.tooFarAhead(k, now) && !k.warnedAhead {
@@ -401,7 +419,31 @@ func (i *Issuer) Maintain() error {
 		return err
 	}
 	i.publish(now)
+	i.writeMirror(now)
 	return nil
+}
+
+// writeMirror writes the key mirror document to MirrorFileName in the key dir when it differs
+// from the file there. A failure is logged and retried on the next run: the file is a
+// convenience for the operator, the relay does not read it.
+func (i *Issuer) writeMirror(now time.Time) {
+	doc := mirrorJSON(i.sched, i.keys, now, i.cfg.BatchMax)
+	path := filepath.Join(i.cfg.KeyDir, MirrorFileName)
+	if i.mirrorFile == nil {
+		if b, err := os.ReadFile(path); err == nil { //nolint:gosec // a fixed name in the configured key dir
+			i.mirrorFile = b
+		}
+	}
+	if bytes.Equal(doc, i.mirrorFile) {
+		return
+	}
+	if err := writeFileReplace(path, doc, mirrorFileMode); err != nil {
+		i.mirrorFile = nil
+		i.cfg.Logger.Error("privacypass: writing the key mirror file failed", "err", err)
+		return
+	}
+	i.mirrorFile = doc
+	i.cfg.Logger.Info("privacypass: wrote the key mirror file; publish it at the mirror URL")
 }
 
 func (i *Issuer) now() time.Time { return i.cfg.Now().Truncate(time.Second) }
@@ -475,9 +517,8 @@ func (i *Issuer) openStores(now time.Time) error {
 			s, err = openSpentStore(path, k.id, i.cfg.SpentCap, true)
 		}
 		if errors.Is(err, errSpentStoreGone) {
-			return fmt.Errorf("privacypass: key %s has no spent-nonce store (%s), so its spent tokens "+
-				"would be accepted again; remove the key file to retire the key, or allow a missing store "+
-				"(Config.AllowMissingSpentStore) to accept that", filepath.Base(k.path), filepath.Base(path))
+			return fmt.Errorf("%w: key %s has no store %s", ErrSpentStoreMissing,
+				filepath.Base(k.path), filepath.Base(path))
 		}
 		if err != nil {
 			return fmt.Errorf("privacypass: %w", err)
@@ -581,6 +622,15 @@ func (i *Issuer) MirrorDocument() []byte {
 	return mirrorJSON(i.sched, i.keys, i.now(), i.cfg.BatchMax)
 }
 
+// MirrorFileName is the file in the key dir where the Issuer keeps the current key mirror
+// document (see MirrorDocument), computed with its own rotation and batch max. Maintain rewrites
+// it, atomically, whenever the document changes.
+const MirrorFileName = "mirror.json"
+
+// mirrorFileMode is the mode of MirrorFileName. The document is public; the key dir around it
+// stays closed.
+const mirrorFileMode = 0o644
+
 func mirrorJSON(s schedule, keys []*key, now time.Time, batchMax int) []byte {
 	return directoryJSON(s.listed(s.live(keys, now), now), batchMax)
 }
@@ -600,7 +650,7 @@ func ExportMirror(cfg Config) ([]byte, error) {
 	if cfg.BatchMax == 0 {
 		cfg.BatchMax = DefaultBatchMax
 	}
-	if cfg.Rotation <= PublishAhead || cfg.BatchMax < 1 || cfg.BatchMax > MaxBatchLimit {
+	if cfg.Rotation <= PublishAhead || cfg.Rotation%time.Second != 0 || cfg.BatchMax < 1 || cfg.BatchMax > MaxBatchLimit {
 		return nil, errors.New("privacypass: bad rotation or batch max")
 	}
 	if cfg.Now == nil {

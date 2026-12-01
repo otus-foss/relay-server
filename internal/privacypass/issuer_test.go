@@ -258,7 +258,7 @@ func TestRotationSchedule(t *testing.T) {
 	if err := e.iss.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(e.cfg); !errors.Is(err, errNoKeyFits) {
+	if _, err := New(e.cfg); !errors.Is(err, ErrNoKeyFits) {
 		t.Fatalf("start with no fitting key: %v", err)
 	}
 	e.cfg.AllowKeyReset = true
