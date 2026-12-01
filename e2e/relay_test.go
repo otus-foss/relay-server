@@ -276,44 +276,125 @@ func TestTunnelByteLimit(t *testing.T) {
 	waitFor(t, "the byte_limit close", func() bool { return r.closed("byte_limit") == 1 })
 }
 
-func TestTunnelIdleAndLifetime(t *testing.T) {
+// TestTunnelIdle and TestTunnelLifetime use a relay each, so one test's tunnels never count in
+// the other's close reasons.
+func TestTunnelIdle(t *testing.T) {
 	t.Parallel()
 	up := newUpstream(t)
 	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken,
-		"RELAY_IDLE_TIMEOUT", "300ms", "RELAY_TUNNEL_LIFETIME", "1500ms"), up.port)
+		"RELAY_IDLE_TIMEOUT", "300ms"), up.port)
 	c := r.client(t, up)
 	ctx := testContext(t)
-	authz := client.BearerAuthorization(staticToken)
 
-	t.Run("idle", func(t *testing.T) {
-		tunnel, err := c.Tunnel(ctx, authz, upstreamTarget)
-		if err != nil {
-			t.Fatal(err)
+	tunnel, err := c.Tunnel(ctx, client.BearerAuthorization(staticToken), upstreamTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tunnel.Close() }()
+	_ = tunnel.SetDeadline(time.Now().Add(testTimeout))
+	tc, err := innerTLS(ctx, tunnel, up)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the idle close", func() bool { return r.closed("idle") == 1 })
+	if _, err := getOver(ctx, tc, "/small.png"); err == nil {
+		t.Fatal("request on an idle tunnel worked, want a closed tunnel")
+	}
+}
+
+func TestTunnelLifetime(t *testing.T) {
+	t.Parallel()
+	up := newUpstream(t)
+	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken,
+		"RELAY_TUNNEL_LIFETIME", "1500ms"), up.port)
+	c := r.client(t, up)
+	ctx := testContext(t)
+
+	// /slow keeps bytes moving, so only the lifetime ends the tunnel.
+	start := time.Now()
+	body, err := get(ctx, c, client.BearerAuthorization(staticToken), "/slow", up)
+	if err == nil {
+		t.Fatalf("slow download finished (%d bytes), want a cut", len(body))
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("tunnel lived %v, want about 1.5s", d)
+	}
+	waitFor(t, "the lifetime close", func() bool { return r.closed("lifetime") == 1 })
+}
+
+// TestOperatorRulesWin checks, through app.Run, that RELAY_SELF_ADDRS and RELAY_DENY_CIDRS refuse
+// addresses RELAY_ALLOW_CIDRS opens, without a connection.
+func TestOperatorRulesWin(t *testing.T) {
+	t.Parallel()
+	s := newSentinel(t)
+	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken,
+		"RELAY_SELF_ADDRS", "127.0.0.2", "RELAY_DENY_CIDRS", "127.0.0.3/32"), s.port)
+	authz := client.BearerAuthorization(staticToken)
+	for _, target := range []string{"127.0.0.2:443", "127.0.0.3:443"} {
+		if res := r.rawConnect(t, target, authz); res.StatusCode != http.StatusForbidden {
+			t.Errorf("CONNECT %s: status %d, want 403", target, res.StatusCode)
 		}
-		defer func() { _ = tunnel.Close() }()
-		_ = tunnel.SetDeadline(time.Now().Add(testTimeout))
-		tc, err := innerTLS(ctx, tunnel, up)
-		if err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(time.Second)
-		if _, err := getOver(ctx, tc, "/small.png"); err == nil {
-			t.Fatal("request on an idle tunnel worked, want a closed tunnel")
-		}
-		waitFor(t, "the idle close", func() bool { return r.closed("idle") == 1 })
-	})
-	t.Run("lifetime", func(t *testing.T) {
-		// /slow keeps bytes moving, so only the lifetime ends the tunnel.
-		start := time.Now()
-		body, err := get(ctx, c, authz, "/slow", up)
-		if err == nil {
-			t.Fatalf("slow download finished (%d bytes), want a cut", len(body))
-		}
-		if d := time.Since(start); d > 5*time.Second {
-			t.Errorf("tunnel lived %v, want about 1.5s", d)
-		}
-		waitFor(t, "the lifetime close", func() bool { return r.closed("lifetime") == 1 })
-	})
+	}
+	if got := r.refused("forbidden_address"); got != 2 {
+		t.Errorf("forbidden_address refusals = %d, want 2", got)
+	}
+	if n := s.conns.Load(); n != 0 {
+		t.Fatalf("%d connections reached the local listener", n)
+	}
+	// The allow list itself still works.
+	if res := r.rawConnect(t, "127.0.0.1:443", authz); res.StatusCode != http.StatusOK {
+		t.Errorf("CONNECT to an allowed address: status %d, want 200", res.StatusCode)
+	}
+	waitFor(t, "the allowed connection", func() bool { return s.conns.Load() == 1 })
+}
+
+// TestUnreachableUpstream checks the 502 for a destination that refuses the connection.
+func TestUnreachableUpstream(t *testing.T) {
+	t.Parallel()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := portOf(t, l.Addr())
+	_ = l.Close() // nothing listens there any more
+	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken), port)
+	if res := r.rawConnect(t, upstreamTarget, client.BearerAuthorization(staticToken)); res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("CONNECT to a closed port: status %d, want 502", res.StatusCode)
+	}
+	if got := r.refused("unreachable"); got != 1 {
+		t.Errorf("unreachable refusals = %d, want 1", got)
+	}
+}
+
+// TestShutdownWithOpenTunnel checks that a tunnel still open at shutdown is closed when
+// RELAY_SHUTDOWN_TIMEOUT runs out, and that Run then returns.
+func TestShutdownWithOpenTunnel(t *testing.T) {
+	t.Parallel()
+	up := newUpstream(t)
+	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken,
+		"RELAY_SHUTDOWN_TIMEOUT", "1s"), up.port)
+	c := r.client(t, up)
+	ctx := testContext(t)
+
+	tunnel, err := c.Tunnel(ctx, client.BearerAuthorization(staticToken), upstreamTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tunnel.Close() }()
+	_ = tunnel.SetDeadline(time.Now().Add(testTimeout))
+	tc, err := innerTLS(ctx, tunnel, up)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	r.stop()
+	if d := time.Since(start); d < 900*time.Millisecond || d > 5*time.Second {
+		t.Errorf("shutdown with an open tunnel took %v, want about the 1s timeout", d)
+	}
+	if _, err := tc.Read(make([]byte, 1)); err == nil {
+		t.Error("the tunnel is still open after shutdown")
+	}
 }
 
 func TestPerClientTunnelLimit(t *testing.T) {
