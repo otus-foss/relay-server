@@ -390,6 +390,42 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
+// CloseWrite sends close_notify on the TLS connection to the relay.
+func (b *bufferedConn) CloseWrite() error {
+	if cw, ok := b.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
+}
+
+// Limits of closeTunnel.
+const (
+	closeLinger   = 2 * time.Second
+	closeDrainMax = 64 << 10
+)
+
+// closeTunnel ends a tunnel the way the relay counts as a normal close
+// (relay_tunnels_closed_total{reason="done"}): close_notify to the relay, then read until the
+// relay closes its side, which it does once the destination has closed. Closing the socket at
+// once instead leaves the destination's last bytes (its close_notify) unread, this machine
+// answers them with a TCP reset, and the relay's own half-close fails, so it counts an error.
+// The caller still closes the tunnel. With ctx done already it does nothing: the caller gave up.
+func closeTunnel(ctx context.Context, tunnel net.Conn) {
+	if ctx.Err() != nil {
+		return
+	}
+	cw, ok := tunnel.(interface{ CloseWrite() error })
+	if !ok || cw.CloseWrite() != nil {
+		return
+	}
+	dl := time.Now().Add(closeLinger)
+	if d, has := ctx.Deadline(); has && d.Before(dl) {
+		dl = d
+	}
+	_ = tunnel.SetReadDeadline(dl)
+	_, _ = io.Copy(io.Discard, io.LimitReader(tunnel, closeDrainMax))
+}
+
 // Result is the outcome of Get.
 type Result struct {
 	Status int
@@ -449,5 +485,6 @@ func (c *Client) Get(ctx context.Context, authorization, rawURL string, maxBody 
 	if err != nil {
 		return nil, err
 	}
+	closeTunnel(ctx, tunnel)
 	return &Result{Status: res.StatusCode, Bytes: n}, nil
 }

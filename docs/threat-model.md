@@ -120,18 +120,26 @@ compare it with what the relay serves them. The app does that comparison for eve
   TLS to that host.
 - If the relay's directory names a key that the mirror does not, the app stops using the relay
   and says so.
-- The app refuses a mirror listing more than 3 keys, and keeps using only keys it has already
-  confirmed while the mirror cannot be fetched. So a relay gains nothing by blocking the fetch,
-  and nothing by publishing a long list.
+- The app takes the key it gets tokens for from the mirror, not from the relay's directory: the
+  newest key whose start time has passed. The directory must list the same key, or the app stops
+  using the relay. So the relay cannot pick which listed key a user's tokens carry.
+- The app refuses a mirror listing more than 3 keys.
+- A key counts as confirmed for 24 hours after a mirror fetch that listed it. While the mirror
+  cannot be fetched, the app uses only keys confirmed in the last 24 hours, then stops using the
+  relay until a fetch succeeds; before its first successful fetch it does not use the relay at
+  all. So a relay gains nothing lasting by blocking the fetch, and nothing by publishing a long
+  list.
 
 What this does and does not prove:
 
 - The operator writes the mirror. It is a public statement, not a proof of honesty, and nothing
   on the relay limits what the operator writes there. The limit is the app's: at most 3 keys,
   the same list for everyone, and a history that shows every change.
-- It bounds the attack and does not end it. A dishonest relay could still issue tokens under
-  each of the keys in its mirror at once, and so sort its users into up to 3 groups. That is
-  far from one name tag per user, and it is not nothing.
+- It bounds the attack and does not end it. Every app asks for tokens under the one issuing key
+  the mirror names, so a relay cannot split its users by key while the mirror is current. A
+  relay that blocks the mirror for some users can keep them on keys confirmed earlier for up
+  to 24 hours, which sorts users at most by when they last fetched the mirror, into the few keys
+  a mirror may list. That is far from one name tag per user, and it is not nothing.
 - A relay without a mirror gets no such check. That is the normal case for a self-hosted
   relay, where you are the operator.
 - The mirror's host has to be honest too, or at least not work together with the relay.

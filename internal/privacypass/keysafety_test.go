@@ -171,7 +171,7 @@ func TestClockJump(t *testing.T) {
 
 	for _, jump := range []time.Duration{10 * 365 * 24 * time.Hour, -10 * 365 * 24 * time.Hour} {
 		e.clock.Set(testEpoch.Add(jump))
-		if err := e.iss.Maintain(); !errors.Is(err, errNoKeyFits) {
+		if err := e.iss.Maintain(); !errors.Is(err, ErrNoKeyFits) {
 			t.Fatalf("jump %v: %v", jump, err)
 		}
 		if !sameSnapshot(before, dirSnapshot(t, e.cfg.KeyDir)) {
@@ -185,7 +185,7 @@ func TestClockJump(t *testing.T) {
 	if err := e.iss.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(e.cfg); !errors.Is(err, errNoKeyFits) {
+	if _, err := New(e.cfg); !errors.Is(err, ErrNoKeyFits) {
 		t.Fatalf("start with a wrong clock: %v", err)
 	}
 	if !sameSnapshot(before, dirSnapshot(t, e.cfg.KeyDir)) {

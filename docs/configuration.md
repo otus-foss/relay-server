@@ -24,14 +24,15 @@ Messages never repeat a static token. They name the entry or the line instead. T
 repeat the path in `RELAY_STATIC_TOKENS_FILE` or a URL, because a secret pasted into the wrong
 variable, or a URL with a password, would end up in the system journal.
 
+Problems and warnings go to standard error even when logging is off (`RELAY_LOG=off`), and a
+relay with a problem exits with status 1.
+
 A variable that starts with `RELAY_` and is not on this page is reported as a warning, with the
 closest known name: `"RELAY_AUTHH" is not a setting of the relay and is ignored. Did you mean
 RELAY_AUTH?` It is a warning and not an error because Kubernetes sets variables such as
 `RELAY_SERVICE_HOST` for a service named `relay`. Those names are skipped. The relay prints
 these warnings also when it refuses to start, since a misspelled name is often the reason a
 required setting is missing. Risky settings also give a warning. They are marked below.
-
-Errors and warnings go to standard error, also when `RELAY_LOG` is `off`.
 
 Settings that are only safe on a test machine are refused, not warned about, when the relay
 could be reached from outside. See [Test-only settings](#test-only-settings).
@@ -43,12 +44,12 @@ The relay needs exactly one source for its certificate: ACME, or certificate fil
 | Variable | Default | Meaning and rules |
 |---|---|---|
 | `RELAY_LISTEN_ADDR` | `:443` | Address of the main listener, as `host:port`. The host may be empty for all interfaces. The port is a number from 0 to 65535, digits only. |
-| `RELAY_PUBLIC_NAME` | none | The DNS name clients use for the relay, such as `relay.example.com`. No scheme, port or path, and not an IP address. One dot at the end is dropped. Required when `RELAY_AUTH` includes `privacypass`, because tokens are bound to this name, and when `RELAY_ACME` is on, because the certificate is issued for it. There is no default: set your own name. |
-| `RELAY_TLS_CERT_FILE` | none | Path of the certificate chain in PEM. Set it together with `RELAY_TLS_KEY_FILE`. |
+| `RELAY_PUBLIC_NAME` | none | The DNS name clients use for the relay, such as `relay.example.com`. No scheme, port or path, and not an IP address. One dot at the end is dropped. Required when `RELAY_AUTH` includes `privacypass`, because tokens are bound to this name, and when `RELAY_ACME` is on, because the certificate is issued for it. There is no default: set your own name. The relay looks the name up at start and every minute and refuses tunnels to the addresses it resolves to, as to its own; if the lookup fails, it warns once and keeps the last answer. |
+| `RELAY_TLS_CERT_FILE` | none | Path of the certificate chain in PEM. Set it together with `RELAY_TLS_KEY_FILE`. The relay reads both files once, at startup: restart it after you renew them. |
 | `RELAY_TLS_KEY_FILE` | none | Path of the private key in PEM. Set it together with `RELAY_TLS_CERT_FILE`. |
 | `RELAY_ACME` | `false` | Get and renew a certificate for `RELAY_PUBLIC_NAME` with ACME. Cannot be combined with the certificate files. |
 | `RELAY_ACME_EMAIL` | none | Optional contact address for the ACME account. A plain address, no display name. |
-| `RELAY_ACME_CACHE_DIR` | `/var/lib/otus-relay/acme` | Where the ACME account key and the certificates are kept. Must be writable and should survive restarts. |
+| `RELAY_ACME_CACHE_DIR` | `/var/lib/otus-relay/acme` | Where the ACME account key and the certificates are kept. Must be writable and should survive restarts. The relay makes it with mode `0700`; it warns if an existing directory is open to the group or others. |
 | `RELAY_ACME_DIRECTORY_URL` | `https://acme-v02.api.letsencrypt.org/directory` | The ACME directory. The default is Let's Encrypt production. Must be an `https://` URL without a user name or password. |
 | `RELAY_UNSAFE_PLAINTEXT` | `false` | Listen with plain HTTP, without TLS. For tests and local development only. Needs a loopback `RELAY_LISTEN_ADDR`. Cannot be combined with ACME, certificate files or `static`. Gives a warning. See [Test-only settings](#test-only-settings). |
 | `RELAY_UNSAFE_PUBLIC_LISTENER` | `false` | Lets `RELAY_UNSAFE_PLAINTEXT` and `RELAY_AUTH=none` run on a listener that is not loopback. Only for a test network that cannot be reached from outside. Gives a warning. See [Test-only settings](#test-only-settings). |
@@ -74,17 +75,38 @@ These apply when `RELAY_AUTH` includes `privacypass`.
 
 | Variable | Default | Meaning and rules |
 |---|---|---|
-| `RELAY_KEY_DIR` | `/var/lib/otus-relay/keys` | Where the issuer keys and the lists of spent tokens are kept. Must be writable and must survive restarts. Only one relay may use a directory. `otus-relay keys mirror` reads this variable and no other. |
-| `RELAY_KEY_ROTATION` | `720h` (30 days) | How long a key issues tokens. At least `72h`, because a new key is published 48 hours before it is used. |
+| `RELAY_KEY_DIR` | `/var/lib/otus-relay/keys` | Where the issuer keys and the lists of spent tokens are kept. Must be writable and must survive restarts. Only one relay may use a directory. The relay also keeps the current [key mirror](self-hosting.md#the-key-mirror) document there, as `mirror.json`. `otus-relay keys mirror` reads this variable, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`, and no other. |
+| `RELAY_KEY_ROTATION` | `720h` (30 days) | How long a key issues tokens. At least `72h`, because a new key is published 48 hours before it is used, and a whole number of seconds. |
 | `RELAY_KEY_MIRROR` | none | The `https://` URL where you publish your key list a second time, without a user name or password. For information: the relay never fetches it. See [the key mirror](self-hosting.md#the-key-mirror). |
 | `RELAY_SPENT_MAX` | `50000000` | The most spent tokens the relay records per key. At least 1. A key that reaches the limit cannot accept more tokens until it retires. |
 | `RELAY_POW_BITS` | `22` | Proof-of-work difficulty for issuance, 0 to 32. `0` turns proof of work off. |
-| `RELAY_ISSUANCE_PER_DAY` | `5000` | Tokens one client may get per rolling 24 hours. `0` means no limit, for private relays. |
-| `RELAY_BATCH_MAX` | `100` | The most tokens in one batch request, 1 to 1000. |
+| `RELAY_ISSUANCE_PER_DAY` | `5000` | Tokens one client may get per rolling 24 hours, at most 1073741824 (2³⁰). `0` means no limit, for private relays. |
+| `RELAY_BATCH_MAX` | `100` | The most tokens in one batch request, 1 to 253. 253 is the most that fits the issuer's request size limit. |
+| `RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE` | `false` | Start although a key's list of spent tokens is missing, with an empty list. Tokens already spent under that key then work once more. Gives a warning. See [Recovering the issuer](#recovering-the-issuer). |
+| `RELAY_UNSAFE_KEY_RESET` | `false` | Start over when no key fits the current time: delete the old keys and make a new one. Every token the apps hold stops working. Gives a warning. See [Recovering the issuer](#recovering-the-issuer). |
 
 With `RELAY_POW_BITS=0` and `RELAY_ISSUANCE_PER_DAY=0` together, tokens are free and without
 limit: anyone who can reach the relay can use it as much as they like. The relay gives a warning.
 Keep at least one of the two unless only people you trust can reach the relay.
+
+### Recovering the issuer
+
+The relay refuses to start, rather than lose state without a word, in two cases. Set the matching
+variable for one start, then remove it again:
+
+- **A key file without its list of spent tokens.** The list sits next to the key in
+  `RELAY_KEY_DIR`. If it was lost, for example in a partial restore from a backup, the relay
+  cannot tell which tokens were spent. You can delete the key file instead: its tokens stop
+  working and the apps fetch new ones. Or set `RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE=true`:
+  the relay starts with an empty list, and tokens already spent under that key are accepted
+  once more.
+- **No key fits the current time.** Every key has retired, because the relay was down longer
+  than about two rotation periods or the clock jumped forward, or every key starts
+  more than a rotation period ahead, because the clock jumped back. First check the clock: a
+  wrong clock is the usual cause, and fixing it is the whole fix. If the clock is right, set
+  `RELAY_UNSAFE_KEY_RESET=true`. The relay deletes the retired keys, makes a new one that issues
+  at once, and the apps fetch new tokens. If you run a key mirror, publish the new key list right
+  away.
 
 ## Tunnel limits
 
@@ -101,6 +123,12 @@ Keep at least one of the two unless only people you trust can reach the relay.
 
 Every duration must be at least `1ms`. `500us` is refused.
 
+The relay also caps connections in any state, such as TLS handshakes and issuance requests: four
+per tunnel slot, so `4 × RELAY_MAX_TUNNELS` in all and `4 × RELAY_MAX_TUNNELS_PER_CLIENT` per
+client. Each open tunnel uses two file descriptors, one to the client and one to the image host,
+and every other connection one. With the defaults that is up to about 20,500, so raise the open
+file limit to at least 32768. The systemd unit and the compose file set 65536.
+
 ## Destination rules
 
 The relay refuses tunnels to private, local and cloud metadata addresses on its own.
@@ -108,7 +136,7 @@ The relay refuses tunnels to private, local and cloud metadata addresses on its 
 
 | Variable | Default | Meaning and rules |
 |---|---|---|
-| `RELAY_SELF_ADDRS` | none | The relay's own public addresses, as a list of IP addresses or CIDRs. Tunnels to them are refused, so a tunnel cannot reach the relay or services next to it. The relay already refuses the addresses on its network interfaces. Set this when the public address is not on an interface: in a container, or behind NAT. |
+| `RELAY_SELF_ADDRS` | none | The relay's own public addresses, as a list of IP addresses or CIDRs. Tunnels to them are refused, so a tunnel cannot reach the relay or services next to it. The relay already refuses the addresses on its network interfaces and those `RELAY_PUBLIC_NAME` resolves to. Set this when the public address is neither: in a container or behind NAT where the name points elsewhere, such as at a load balancer, or for services next to the relay. |
 | `RELAY_DENY_CIDRS` | none | More addresses to refuse, as a list of CIDRs or IP addresses. |
 | `RELAY_ALLOW_CIDRS` | none | Addresses to let through although the built-in rules refuse them, as a list of CIDRs or IP addresses. For tests only: every entry must lie inside `127.0.0.0/8`, `::1`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`. Anything else, such as `0.0.0.0/0`, is an error. It never opens link-local or cloud metadata addresses. Gives a warning. |
 

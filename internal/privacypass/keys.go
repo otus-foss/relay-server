@@ -23,6 +23,7 @@ import (
 //
 //	key-<not-before unix seconds>.pem   PKCS#8 RSA-2048 private key, mode 0600
 //	spent-<token_key_id hex>.db        spent-nonce store of that key (bbolt), mode 0600
+//	mirror.json                        the current key mirror document, mode 0644 (MirrorFileName)
 //
 // A key's not-before is when it starts issuing. A key's store is created before its key file, and
 // deleted after it, so a key file never lacks its store; a key whose store is missing is a startup
@@ -195,6 +196,42 @@ func writeFileNoClobber(path string, data []byte) (err error) {
 		return err
 	}
 	if err = os.Remove(tmp); err != nil {
+		return err
+	}
+	return syncDir(dir)
+}
+
+// writeFileReplace writes data to path with the given mode, replacing the file there in one step:
+// temporary file, fsync, rename over path, fsync of the directory. Readers see the old file or
+// the new one, never a partial one.
+func writeFileReplace(path string, data []byte, mode os.FileMode) (err error) {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, tmpPrefix+"*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err = f.Chmod(mode); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err = f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
 	return syncDir(dir)
