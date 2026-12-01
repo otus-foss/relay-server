@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/otus-foss/relay-server/internal/privacypass"
 )
 
 // AuthMode is one way a client may authenticate (RELAY_AUTH).
@@ -87,7 +89,7 @@ func (Secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }
 // Limits and defaults that other packages or the docs name.
 const (
 	// KeyPublishAhead is how long before use a new issuer key appears in the directory.
-	KeyPublishAhead = 48 * time.Hour
+	KeyPublishAhead = privacypass.PublishAhead
 	// MinKeyRotation is the shortest RELAY_KEY_ROTATION.
 	MinKeyRotation = 72 * time.Hour
 	// MinStaticTokenLen is the shortest static token.
@@ -101,8 +103,11 @@ const (
 	defaultBatchMax         = 100
 	defaultACMEDirectoryURL = "https://acme-v02.api.letsencrypt.org/directory"
 	maxPoWBits              = 32
-	maxBatchMax             = 1000
-	maxTokensFileSize       = 1 << 20
+	// maxBatchMax is the issuer's limit: the largest batch request that fits its body limit.
+	maxBatchMax = privacypass.MaxBatchLimit
+	// maxIssuancePerDay is the issuer's limit on RELAY_ISSUANCE_PER_DAY.
+	maxIssuancePerDay = privacypass.MaxIssuancePerDay
+	maxTokensFileSize = 1 << 20
 )
 
 // Config is the relay's checked configuration.
@@ -240,7 +245,7 @@ func Load(getenv func(string) string) (*Config, error) {
 	c.KeyMirror = l.httpsURL("RELAY_KEY_MIRROR", "")
 	c.SpentMax = l.integer("RELAY_SPENT_MAX", 50_000_000, 1, maxInt)
 	c.PoWBits = l.integer("RELAY_POW_BITS", 22, 0, maxPoWBits)
-	c.IssuancePerDay = l.integer("RELAY_ISSUANCE_PER_DAY", 5000, 0, maxInt)
+	c.IssuancePerDay = l.integer("RELAY_ISSUANCE_PER_DAY", 5000, 0, maxIssuancePerDay)
 	c.BatchMax = l.batchMax()
 	c.UnsafeAllowMissingSpentStore = l.boolean("RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE")
 	c.UnsafeKeyReset = l.boolean("RELAY_UNSAFE_KEY_RESET")
@@ -335,6 +340,31 @@ func MirrorFromEnv(getenv func(string) string) (MirrorSettings, error) {
 		return MirrorSettings{}, errors.Join(l.errs...)
 	}
 	return m, nil
+}
+
+// HealthSettings are the settings `otus-relay healthcheck` needs.
+type HealthSettings struct {
+	ListenAddr      string
+	PublicName      string
+	UnsafePlaintext bool
+}
+
+// HealthFromEnv reads RELAY_LISTEN_ADDR, RELAY_PUBLIC_NAME and RELAY_UNSAFE_PLAINTEXT with
+// getenv and no other variable, with the defaults and rules of Load. `otus-relay healthcheck`
+// uses it instead of Load, so the probe works where the relay's other settings cannot be read,
+// such as in a transient systemd unit without the service's credentials. The error joins one
+// *Error per bad variable.
+func HealthFromEnv(getenv func(string) string) (HealthSettings, error) {
+	l := &loader{getenv: getenv, bad: map[string]bool{}}
+	h := HealthSettings{
+		ListenAddr:      l.listenAddr("RELAY_LISTEN_ADDR", ":443"),
+		PublicName:      l.dnsName("RELAY_PUBLIC_NAME"),
+		UnsafePlaintext: l.boolean("RELAY_UNSAFE_PLAINTEXT"),
+	}
+	if len(l.errs) > 0 {
+		return HealthSettings{}, errors.Join(l.errs...)
+	}
+	return h, nil
 }
 
 const (
@@ -442,8 +472,16 @@ func (l *loader) duration(name string, def, lo time.Duration) time.Duration {
 	return d
 }
 
+// keyRotation reads RELAY_KEY_ROTATION: at least MinKeyRotation, in whole seconds, as the
+// issuer needs.
 func (l *loader) keyRotation() time.Duration {
-	return l.duration("RELAY_KEY_ROTATION", defaultKeyRotation, MinKeyRotation)
+	const name = "RELAY_KEY_ROTATION"
+	d := l.duration(name, defaultKeyRotation, MinKeyRotation)
+	if d%time.Second != 0 {
+		l.fail(name, "%s is not a whole number of seconds", echo(l.get(name)))
+		return defaultKeyRotation
+	}
+	return d
 }
 
 func (l *loader) batchMax() int { return l.integer("RELAY_BATCH_MAX", defaultBatchMax, 1, maxBatchMax) }

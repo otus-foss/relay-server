@@ -154,7 +154,7 @@ func TestEveryVariable(t *testing.T) {
 		"RELAY_SPENT_MAX":                        "1000",
 		"RELAY_POW_BITS":                         "0",
 		"RELAY_ISSUANCE_PER_DAY":                 "0",
-		"RELAY_BATCH_MAX":                        "1000",
+		"RELAY_BATCH_MAX":                        "253",
 		"RELAY_UNSAFE_ALLOW_MISSING_SPENT_STORE": "true",
 		"RELAY_UNSAFE_KEY_RESET":                 "1",
 		"RELAY_MAX_TUNNEL_BYTES":                 "1048576",
@@ -190,7 +190,7 @@ func TestEveryVariable(t *testing.T) {
 		SpentMax:                     1000,
 		PoWBits:                      0,
 		IssuancePerDay:               0,
-		BatchMax:                     1000,
+		BatchMax:                     253,
 		UnsafeAllowMissingSpentStore: true,
 		UnsafeKeyReset:               true,
 		MaxTunnelBytes:               1 << 20,
@@ -500,9 +500,11 @@ func TestInvalid(t *testing.T) {
 		{"PoW bits too many", base.with("RELAY_POW_BITS", "33"), "RELAY_POW_BITS", "0 to 32"},
 		{"PoW bits negative", base.with("RELAY_POW_BITS", "-1"), "RELAY_POW_BITS", "0 to 32"},
 		{"PoW bits fractional", base.with("RELAY_POW_BITS", "22.5"), "RELAY_POW_BITS", "whole number"},
-		{"issuance negative", base.with("RELAY_ISSUANCE_PER_DAY", "-1"), "RELAY_ISSUANCE_PER_DAY", "too small"},
-		{"batch max zero", base.with("RELAY_BATCH_MAX", "0"), "RELAY_BATCH_MAX", "1 to 1000"},
-		{"batch max too big", base.with("RELAY_BATCH_MAX", "1001"), "RELAY_BATCH_MAX", "1 to 1000"},
+		{"issuance negative", base.with("RELAY_ISSUANCE_PER_DAY", "-1"), "RELAY_ISSUANCE_PER_DAY", "0 to 1073741824"},
+		{"issuance over the issuer's limit", base.with("RELAY_ISSUANCE_PER_DAY", "1073741825"), "RELAY_ISSUANCE_PER_DAY", "0 to 1073741824"},
+		{"batch max zero", base.with("RELAY_BATCH_MAX", "0"), "RELAY_BATCH_MAX", "1 to 253"},
+		{"batch max over the issuer's limit", base.with("RELAY_BATCH_MAX", "254"), "RELAY_BATCH_MAX", "1 to 253"},
+		{"rotation not in whole seconds", base.with("RELAY_KEY_ROTATION", "72h0m0.5s"), "RELAY_KEY_ROTATION", "whole number of seconds"},
 
 		// Tunnel limits.
 		{"tunnel bytes zero", base.with("RELAY_MAX_TUNNEL_BYTES", "0"), "RELAY_MAX_TUNNEL_BYTES", "too small"},
@@ -1008,6 +1010,35 @@ func TestMirrorFromEnv(t *testing.T) {
 	}
 	if _, err := MirrorFromEnv(env{"RELAY_KEY_ROTATION": "24h"}.getenv); err == nil || !strings.Contains(err.Error(), "too short") {
 		t.Errorf("short rotation: %v", err)
+	}
+}
+
+func TestHealthFromEnv(t *testing.T) {
+	// Only the three variables the probe needs are read: a tokens file that only the service can
+	// read, or any other bad setting, does not stop it.
+	var asked []string
+	getenv := func(e env) func(string) string {
+		return func(name string) string {
+			asked = append(asked, name)
+			return e[name]
+		}
+	}
+	h, err := HealthFromEnv(getenv(env{"RELAY_AUTH": "static", "RELAY_STATIC_TOKENS_FILE": "/nowhere"}))
+	if want := (HealthSettings{ListenAddr: ":443"}); err != nil || h != want {
+		t.Errorf("defaults: %+v, %v", h, err)
+	}
+	h, err = HealthFromEnv(getenv(env{"RELAY_LISTEN_ADDR": "127.0.0.1:8080", "RELAY_PUBLIC_NAME": "Relay.Example.com.", "RELAY_UNSAFE_PLAINTEXT": "true"}))
+	if want := (HealthSettings{ListenAddr: "127.0.0.1:8080", PublicName: "relay.example.com", UnsafePlaintext: true}); err != nil || h != want {
+		t.Errorf("set: %+v, %v", h, err)
+	}
+	for _, n := range asked {
+		if n != "RELAY_LISTEN_ADDR" && n != "RELAY_PUBLIC_NAME" && n != "RELAY_UNSAFE_PLAINTEXT" {
+			t.Errorf("HealthFromEnv read %s", n)
+		}
+	}
+	_, err = HealthFromEnv(env{"RELAY_LISTEN_ADDR": "nowhere", "RELAY_UNSAFE_PLAINTEXT": "maybe"}.getenv)
+	if err == nil || !strings.Contains(err.Error(), "RELAY_LISTEN_ADDR: ") || !strings.Contains(err.Error(), "RELAY_UNSAFE_PLAINTEXT: ") {
+		t.Errorf("bad values: %v", err)
 	}
 }
 
