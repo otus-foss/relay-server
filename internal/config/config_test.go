@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/otus-foss/relay-server/internal/privacypass"
 )
 
 const (
@@ -1298,5 +1300,18 @@ func TestDocsExamplesLoad(t *testing.T) {
 	}
 	if !strings.Contains(read("docker-compose.yml"), "${RELAY_SELF_ADDRS:?") {
 		t.Error("docker-compose.yml does not require RELAY_SELF_ADDRS")
+	}
+}
+
+// The limits of config are the issuer's, so a valid configuration never fails privacypass.New.
+func TestIssuerLimits(t *testing.T) {
+	if MinKeyRotation <= privacypass.PublishAhead || MinKeyRotation%time.Second != 0 {
+		t.Errorf("MinKeyRotation %v does not satisfy the issuer (> %v, whole seconds)", MinKeyRotation, privacypass.PublishAhead)
+	}
+	if defaultKeyRotation < MinKeyRotation || defaultKeyRotation%time.Second != 0 {
+		t.Errorf("defaultKeyRotation %v", defaultKeyRotation)
+	}
+	if maxBatchMax != privacypass.MaxBatchLimit || maxIssuancePerDay != privacypass.MaxIssuancePerDay || maxPoWBits > privacypass.MaxPoWBits {
+		t.Error("config limits differ from the issuer's")
 	}
 }

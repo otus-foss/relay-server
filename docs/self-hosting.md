@@ -226,8 +226,13 @@ relay serves them. The app does this on every user's behalf:
   relay cannot change the answer.
 - If the relay's directory names a key that the mirror does not, the app stops using the relay
   and says so.
-- The app refuses a mirror listing more than 3 keys, and keeps using only keys it has already
-  confirmed while the mirror cannot be fetched.
+- The app takes the key it gets tokens for from the mirror, not from the relay's directory, and
+  the directory must list that same key.
+- The app refuses a mirror listing more than 3 keys.
+- A key counts as confirmed for 24 hours after a fetch of the mirror that listed it. While the
+  mirror cannot be fetched, the app keeps using keys confirmed in the last 24 hours, then stops
+  using the relay until a fetch succeeds. Before its first successful fetch, the app does not use
+  the relay at all.
 
 You write the mirror yourself, so it is a public statement, not a proof. What holds you to it
 is that everyone gets the same list, that the list is short, and that its history shows every
@@ -236,7 +241,10 @@ change. The [threat model](threat-model.md#key-consistency) says what remains.
 A mirror is optional. Without one the app skips this check. A public repository on GitHub works
 well: the file has a stable `https://` address and a public history.
 
-1. Start the relay once, so it makes its keys.
+1. Start the relay once, so it makes its keys. The relay keeps the current key list in
+   `RELAY_KEY_DIR` as `mirror.json` (`/var/lib/otus-relay/keys/mirror.json` by default), and
+   rewrites that file, in one step, whenever the list changes. At log level `info` it logs each
+   change.
 2. Print the key list:
 
    ```sh
@@ -247,24 +255,29 @@ well: the file has a stable `https://` address and a public history.
    sudo -u otus-relay /usr/local/bin/otus-relay keys mirror > relay.example.com.json
    ```
 
-   The command reads the keys in `RELAY_KEY_DIR`, and `RELAY_KEY_ROTATION` and
-   `RELAY_BATCH_MAX`, and no other setting, so it needs neither the env file nor a token. It
-   only reads, and the running relay is not disturbed. If you set any of the three in the env
-   file, pass the same values along:
+   The command prints the relay's `mirror.json`, which the relay made with its own settings. A
+   key dir without that file comes from a relay older than this command; then the command
+   computes the list from the keys there with `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`. Standard
+   error says which of the two it printed, and for a computed list, which rotation it used. The
+   command reads `RELAY_KEY_DIR`, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX` and no other
+   setting, so it needs neither the env file nor a token. It only reads, and the running relay is
+   not disturbed. If you set `RELAY_KEY_DIR` in the env file, pass the same value along; for a
+   computed list, pass the other two as well:
    `sudo -u otus-relay env RELAY_KEY_DIR=/your/keys RELAY_KEY_ROTATION=1440h /usr/local/bin/otus-relay keys mirror`.
    Do not run it as root or as another user: the state directory is closed to everyone but
    `otus-relay`, and should stay so.
 
-3. Publish the file at the mirror address, and set `RELAY_KEY_MIRROR` to that address. The
-   relay never fetches it. The setting records where the list is.
+3. Publish the file at the mirror address before apps learn about it, and set
+   `RELAY_KEY_MIRROR` to that address. The relay never fetches it. The setting records where the
+   list is. An app that knows of a mirror does not use the relay until it has fetched it once.
 4. Do this again once per rotation period. The list changes when the relay makes its next key,
    which is a full period before that key issues. The key appears in the relay's directory 2
    days before it issues. The mirror must have it by then. With the defaults you have 28 days.
 
-Put a reminder in your calendar, or run step 2 from a timer and publish when the output changes.
+Put a reminder in your calendar, or have a timer publish `mirror.json` whenever it changes.
 If the mirror falls behind, apps stop using your relay until you update it. If the mirror
-cannot be reached, apps keep the keys they have already confirmed and accept no new key until
-it can.
+cannot be reached, apps keep using the keys they confirmed in the last 24 hours, and after that
+stop using the relay until the mirror can be fetched again. Keep the mirror's host reliable.
 
 ### What to back up
 
@@ -316,16 +329,18 @@ addresses, destination hosts, tokens and per-tunnel records out of its logs.
 
 ## Commands
 
-`otus-relay` with no arguments runs the relay. `healthcheck` reads the same `RELAY_` settings,
-so run it with the relay's environment (`docker compose exec relay ...`, or `systemd-run` as in
-[Check that it works](#check-that-it-works)). `keys mirror` reads only three of them, as
+`otus-relay` with no arguments runs the relay. `healthcheck` reads only `RELAY_LISTEN_ADDR`,
+`RELAY_PUBLIC_NAME` and `RELAY_UNSAFE_PLAINTEXT`; run it with the relay's environment
+(`docker compose exec relay ...`, or `systemd-run` as in
+[Check that it works](#check-that-it-works)) so they match. `keys mirror` reads only
+`RELAY_KEY_DIR`, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`, as
 [the key mirror](#the-key-mirror) section shows.
 
 | Command | What it does |
 |---|---|
 | `otus-relay` or `otus-relay serve` | Runs the relay until it gets `SIGINT` or `SIGTERM`, then gives open tunnels `RELAY_SHUTDOWN_TIMEOUT` to finish. A second signal stops it at once. |
 | `otus-relay healthcheck` | Exits 0 when the local relay answers `/healthz` with `200`, else 1. See [Check that it works](#check-that-it-works). |
-| `otus-relay keys mirror` | Prints the [key mirror](#the-key-mirror) document. Read-only, safe while the relay runs. Reads only `RELAY_KEY_DIR`, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`. Needs a relay with `privacypass` that started once. |
+| `otus-relay keys mirror` | Prints the [key mirror](#the-key-mirror) document: the relay's `mirror.json` in `RELAY_KEY_DIR`, or, without it, one computed from the keys there. Read-only, safe while the relay runs. Reads only `RELAY_KEY_DIR`, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`. Needs a relay with `privacypass` that started once. |
 | `otus-relay version` | Prints the version. |
 | `otus-relay help` | Lists the commands. |
 
@@ -447,14 +462,15 @@ curl --silent --show-error https://relay.example.com/healthz
 
 prints `ok` when the relay accepts tunnels.
 
-On the server itself, `otus-relay healthcheck` asks the running relay the same question, with the
-same settings, and exits with status 0 when it answers. It connects to the port of
-`RELAY_LISTEN_ADDR` on 127.0.0.1 (or on the listen address, if that is a single address) and does
+On the server itself, `otus-relay healthcheck` asks the running relay the same question and
+exits with status 0 when it answers. It reads only `RELAY_LISTEN_ADDR`, `RELAY_PUBLIC_NAME` and
+`RELAY_UNSAFE_PLAINTEXT`. It connects to the port of `RELAY_LISTEN_ADDR` on 127.0.0.1 (on `::1`
+for `[::]`, or on the listen address, if that is a single address) and does
 not check the certificate, so it also works before an ACME certificate is trusted. The container
 image runs it as its Docker `HEALTHCHECK`; `docker compose ps` shows the result. Under systemd:
 
 ```sh
-sudo systemd-run --pipe --quiet -p EnvironmentFile=/etc/otus-relay/env \
+sudo systemd-run --pipe --quiet --collect -p EnvironmentFile=/etc/otus-relay/env \
   /usr/local/bin/otus-relay healthcheck && echo healthy
 ```
 
