@@ -409,8 +409,11 @@ const (
 // relay closes its side, which it does once the destination has closed. Closing the socket at
 // once instead leaves the destination's last bytes (its close_notify) unread, this machine
 // answers them with a TCP reset, and the relay's own half-close fails, so it counts an error.
-// The caller still closes the tunnel.
+// The caller still closes the tunnel. With ctx done already it does nothing: the caller gave up.
 func closeTunnel(ctx context.Context, tunnel net.Conn) {
+	if ctx.Err() != nil {
+		return
+	}
 	cw, ok := tunnel.(interface{ CloseWrite() error })
 	if !ok || cw.CloseWrite() != nil {
 		return

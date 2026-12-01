@@ -419,3 +419,39 @@ func TestCancelWithoutDeadline(t *testing.T) {
 		return err
 	})
 }
+
+// A caller that gave up does not wait for the relay: closeTunnel neither half-closes nor reads.
+func TestCloseTunnelAfterCancel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close() }()
+	s, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := time.Now()
+	closeTunnel(ctx, c) // the peer never closes: a drain would wait for closeLinger
+	if d := time.Since(start); d > closeLinger/2 {
+		t.Errorf("closeTunnel waited %v after cancel", d)
+	}
+	_ = s.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, err := s.Read(make([]byte, 1)); !isTimeout(err) {
+		t.Errorf("peer read %v, want a timeout (no half-close)", err)
+	}
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
