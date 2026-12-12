@@ -858,16 +858,28 @@ func (l *loader) prefixes(name string) []netip.Prefix {
 	return out
 }
 
-// proxyProtocolFrom reads RELAY_PROXY_PROTOCOL_FROM. A /0 would trust every peer, and then any
-// client could send its own header and claim any address, to escape its limits or to use up
-// someone else's.
+// proxyProtocolFrom reads RELAY_PROXY_PROTOCOL_FROM. A trusted peer may claim any client address,
+// to escape its own limits or to use up someone else's, so the list must name routers, not
+// networks: a prefix wider than /8 for IPv4 or /16 for IPv6 is refused, which also stops /0 split
+// into halves. Link-local prefixes are refused because a peer's link-local address carries a
+// zone and would never match them.
 func (l *loader) proxyProtocolFrom() []netip.Prefix {
 	const name = "RELAY_PROXY_PROTOCOL_FROM"
 	out := l.prefixes(name)
 	for _, p := range out {
-		if p.Bits() == 0 {
-			l.fail(name, "%s trusts every address, so any client could claim any address and "+
-				"escape its limits. List the addresses of your TLS router only", echo(p.String()))
+		minBits := 16
+		if p.Addr().Is4() {
+			minBits = 8
+		}
+		switch {
+		case p.Bits() < minBits:
+			l.fail(name, "%s is wider than /%d and trusts too many addresses: any of them could "+
+				"claim any client address and escape its limits. List the addresses of your TLS "+
+				"router only", echo(p.String()), minBits)
+			return nil
+		case p.Addr().IsLinkLocalUnicast():
+			l.fail(name, "%s is link-local. A router that connects from a link-local address "+
+				"never matches it; list the router's other address", echo(p.String()))
 			return nil
 		}
 	}

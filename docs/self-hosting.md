@@ -195,12 +195,18 @@ Then let the relay listen where the router connects, and trust the router's addr
   `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`,
   where `<project>` is the name of the folder that holds the compose file, then set
   `RELAY_PROXY_PROTOCOL_FROM` to it, such as `172.18.0.1`. The gateway can change when the
-  network is made again. To keep it, give the network a fixed subnet in the compose file.
+  network is made again. To keep it, give the network a fixed subnet and gateway in the compose
+  file. Trust the gateway's single address, never the subnet, and keep the relay alone on that
+  network: a container beside it could take over the gateway's address and send headers of its
+  own.
 
 Trust the router and nothing else. Whatever connects from a trusted address can name any
 client address in its header, to escape its limits or to use up someone else's. Keep the
 relay's port closed to everything but the router, as the loopback addresses above do. The
-relay refuses a list that trusts every address.
+relay refuses a prefix wider than `/8` for IPv4 or `/16` for IPv6, and link-local addresses.
+
+If the router stops sending headers, or its address no longer matches, the relay closes every
+connection. With [metrics](#metrics) on, `relay_proxy_header_failures_total` counts them.
 
 Everything else stays as it is. ACME works: the router forwards the certificate authority's
 check like any other connection to the name. `RELAY_SELF_ADDRS` still names the server's public

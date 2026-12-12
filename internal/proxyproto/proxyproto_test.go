@@ -257,3 +257,88 @@ func TestTrusts(t *testing.T) {
 		}
 	}
 }
+
+// fixedOnly hands out the fixed part of a header and fails the test on any read after it.
+type fixedOnly struct {
+	t    *testing.T
+	data []byte
+}
+
+func (r *fixedOnly) Read(b []byte) (int, error) {
+	if len(r.data) == 0 {
+		r.t.Error("read past the fixed part of a header the parser could already refuse")
+		return 0, io.EOF
+	}
+	n := copy(b, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+func TestReadHeaderRefusesFromTheFixedPart(t *testing.T) {
+	for name, in := range map[string][]byte{
+		"UNIX family":          header(0x21, 0x31, make([]byte, 216)),
+		"unknown command":      header(0x2F, 0x11, make([]byte, MaxDataLen)),
+		"datagram transport":   header(0x21, 0x12, inet(src4, dst4)),
+		"IPv4 block too short": header(0x21, 0x11, make([]byte, 11)),
+		"IPv6 block too short": header(0x21, 0x21, make([]byte, 35)),
+		"over the size limit":  header(0x20, 0x00, make([]byte, MaxDataLen+1)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := ReadHeader(&fixedOnly{t: t, data: in[:fixedLen]}); !errors.Is(err, ErrHeader) {
+				t.Errorf("err = %v, want ErrHeader", err)
+			}
+		})
+	}
+}
+
+func TestListenerMappedSourceIsIPv4(t *testing.T) {
+	l := listen(t, "127.0.0.0/8")
+	mapped := netip.AddrPortFrom(netip.AddrFrom16(src4.Addr().As16()), src4.Port())
+	_, server := connect(t, l, header(0x21, 0x21, inet(mapped, dst6)))
+	if got := server.RemoteAddr().String(); got != src4.String() {
+		t.Errorf("RemoteAddr = %s, want the IPv4 address %s, so limits use its /32", got, src4)
+	}
+}
+
+func TestListenerServerDeadlineFirst(t *testing.T) {
+	l := listen(t, "127.0.0.0/8")
+	_, server := connect(t, l, header(0x21, 0x11, inet(src4, dst4)))
+	// The server's deadline comes first: the header is read before it, and the deadline is then
+	// the server's own, not cleared by the header's.
+	if err := server.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if got := server.RemoteAddr().String(); got != src4.String() {
+		t.Errorf("RemoteAddr = %s, want %s", got, src4)
+	}
+	start := time.Now()
+	_, err := server.Read(make([]byte, 1))
+	if ne := net.Error(nil); !errors.As(err, &ne) || !ne.Timeout() {
+		t.Fatalf("Read: %v, want the server's timeout", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Read gave up after %v, want the server's 200ms deadline", d)
+	}
+}
+
+func TestListenerCloseEndsAStalledHeader(t *testing.T) {
+	l := listen(t, "127.0.0.0/8")
+	_, server := connect(t, l, LocalHeader[:8])
+	done := make(chan error, 1)
+	go func() {
+		_, err := server.Read(make([]byte, 1))
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrHeader) {
+			t.Errorf("Read: %v, want ErrHeader", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not end the wait for the header, as relay shutdown needs")
+	}
+}

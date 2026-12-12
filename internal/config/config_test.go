@@ -532,9 +532,13 @@ func TestInvalid(t *testing.T) {
 		{"self addr with a zone", base.with("RELAY_SELF_ADDRS", "fe80::1%eth0"), "RELAY_SELF_ADDRS", "entry 1"},
 		{"second self addr is bad", base.with("RELAY_SELF_ADDRS", "203.0.113.7,203.0.113"), "RELAY_SELF_ADDRS", "entry 2"},
 		{"proxy protocol from a name", base.with("RELAY_PROXY_PROTOCOL_FROM", "caddy"), "RELAY_PROXY_PROTOCOL_FROM", "entry 1"},
-		{"proxy protocol from everyone", base.with("RELAY_PROXY_PROTOCOL_FROM", "127.0.0.1,0.0.0.0/0"), "RELAY_PROXY_PROTOCOL_FROM", "trusts every address"},
-		{"proxy protocol from every IPv6 address", base.with("RELAY_PROXY_PROTOCOL_FROM", "::/0"), "RELAY_PROXY_PROTOCOL_FROM", "trusts every address"},
-		{"proxy protocol from every mapped address", base.with("RELAY_PROXY_PROTOCOL_FROM", "::ffff:0.0.0.0/96"), "RELAY_PROXY_PROTOCOL_FROM", "trusts every address"},
+		{"proxy protocol from everyone", base.with("RELAY_PROXY_PROTOCOL_FROM", "127.0.0.1,0.0.0.0/0"), "RELAY_PROXY_PROTOCOL_FROM", "wider than"},
+		{"proxy protocol from every IPv6 address", base.with("RELAY_PROXY_PROTOCOL_FROM", "::/0"), "RELAY_PROXY_PROTOCOL_FROM", "wider than"},
+		{"proxy protocol from every mapped address", base.with("RELAY_PROXY_PROTOCOL_FROM", "::ffff:0.0.0.0/96"), "RELAY_PROXY_PROTOCOL_FROM", "wider than"},
+		{"proxy protocol from two halves of everyone", base.with("RELAY_PROXY_PROTOCOL_FROM", "0.0.0.0/1,128.0.0.0/1"), "RELAY_PROXY_PROTOCOL_FROM", "wider than /8"},
+		{"proxy protocol from a wide IPv6 prefix", base.with("RELAY_PROXY_PROTOCOL_FROM", "2001:db8::/15"), "RELAY_PROXY_PROTOCOL_FROM", "wider than /16"},
+		{"proxy protocol from IPv6 link-local", base.with("RELAY_PROXY_PROTOCOL_FROM", "fe80::/64"), "RELAY_PROXY_PROTOCOL_FROM", "link-local"},
+		{"proxy protocol from IPv4 link-local", base.with("RELAY_PROXY_PROTOCOL_FROM", "169.254.0.1"), "RELAY_PROXY_PROTOCOL_FROM", "link-local"},
 		{"deny CIDR with too many bits", base.with("RELAY_DENY_CIDRS", "10.0.0.0/33"), "RELAY_DENY_CIDRS", "entry 1"},
 		{"deny CIDR list with a stray comma", base.with("RELAY_DENY_CIDRS", "10.0.0.0/8,,192.0.2.0/24"), "RELAY_DENY_CIDRS", "entry 2 is empty"},
 		{"deny CIDR separated by spaces", base.with("RELAY_DENY_CIDRS", "10.0.0.0/8 192.0.2.0/24"), "RELAY_DENY_CIDRS", "entry 1"},
@@ -1022,7 +1026,7 @@ func TestMirrorFromEnv(t *testing.T) {
 }
 
 func TestHealthFromEnv(t *testing.T) {
-	// Only the three variables the probe needs are read: a tokens file that only the service can
+	// Only the four variables the probe needs are read: a tokens file that only the service can
 	// read, or any other bad setting, does not stop it.
 	var asked []string
 	getenv := func(e env) func(string) string {

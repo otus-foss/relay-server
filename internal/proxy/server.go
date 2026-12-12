@@ -26,6 +26,7 @@ import (
 	"github.com/otus-foss/relay-server/internal/clientkey"
 	"github.com/otus-foss/relay-server/internal/metrics"
 	"github.com/otus-foss/relay-server/internal/netguard"
+	"github.com/otus-foss/relay-server/internal/proxyproto"
 )
 
 // ErrServerClosed is returned by Serve after Shutdown or Close.
@@ -366,7 +367,13 @@ func (s *Server) serveConn(c net.Conn) {
 		err := tc.HandshakeContext(ctx)
 		cancel()
 		if err != nil {
-			s.m.handshakeFailures.Inc()
+			// Counted apart, so a router that stopped sending headers, or a trusted address that
+			// no longer matches, shows as such and not as clients failing TLS.
+			if errors.Is(err, proxyproto.ErrHeader) {
+				s.m.proxyHeaderFails.Inc()
+			} else {
+				s.m.handshakeFailures.Inc()
+			}
 			return
 		}
 		if tc.ConnectionState().NegotiatedProtocol == ACMEProtocol {

@@ -447,8 +447,13 @@ func proxyHeader(src netip.AddrPort) []byte {
 func TestProxyProtocol(t *testing.T) {
 	t.Parallel()
 	up := newUpstream(t)
-	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken,
-		"RELAY_MAX_TUNNELS_PER_CLIENT", "1", "RELAY_PROXY_PROTOCOL_FROM", "127.0.0.1"), up.port)
+	ml, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := startRelayWith(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken,
+		"RELAY_MAX_TUNNELS_PER_CLIENT", "1", "RELAY_PROXY_PROTOCOL_FROM", "127.0.0.1"),
+		app.Options{DialPort: up.port, MetricsListener: ml})
 	authz := client.BearerAuthorization(staticToken)
 	alice := proxyHeader(netip.MustParseAddrPort("198.51.100.7:50000"))
 	bob := proxyHeader(netip.MustParseAddrPort("198.51.100.8:50000"))
@@ -469,6 +474,13 @@ func TestProxyProtocol(t *testing.T) {
 		_ = conn.Close()
 		t.Fatal("TLS without a header from a trusted peer succeeded")
 	}
+	// It is counted as a missing header, not as a client failing TLS.
+	hc := &http.Client{Timeout: testTimeout}
+	waitFor(t, "the missing header counted", func() bool {
+		_, text := fetchText(t, hc, "http://"+r.metricsAddr+app.MetricsPath)
+		return strings.Contains(text, "relay_proxy_header_failures_total 1") &&
+			strings.Contains(text, "relay_tls_handshake_failures_total 0")
+	})
 }
 
 func TestHealthAndMetrics(t *testing.T) {

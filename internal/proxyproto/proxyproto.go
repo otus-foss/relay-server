@@ -37,9 +37,6 @@ const (
 	famInet6 = 0x2
 
 	protoStream = 0x1
-
-	inetLen  = 4 + 4 + 2 + 2
-	inet6Len = 16 + 16 + 2 + 2
 )
 
 // ErrHeader means the connection did not start with a valid version 2 header that the relay
@@ -65,25 +62,34 @@ func ReadHeader(r io.Reader) (netip.AddrPort, error) {
 	}
 	cmd, fam := fixed[12]&0x0F, fixed[13]
 	n := int(binary.BigEndian.Uint16(fixed[14:]))
-	if n > MaxDataLen {
+	// Decide from the fixed part alone whether the header can be accepted, so a bad one is
+	// refused at once instead of after waiting for and allocating up to MaxDataLen bytes.
+	var addrLen int
+	switch {
+	case n > MaxDataLen:
+		return netip.AddrPort{}, ErrHeader
+	case cmd == cmdLocal:
+		// The format tells receivers to ignore the family and addresses of a LOCAL header.
+	case cmd != cmdProxy || fam&0x0F != protoStream:
+		return netip.AddrPort{}, ErrHeader
+	case fam>>4 == famInet:
+		addrLen = 4
+	case fam>>4 == famInet6:
+		addrLen = 16
+	default:
+		return netip.AddrPort{}, ErrHeader
+	}
+	if cmd == cmdProxy && n < 2*addrLen+4 {
 		return netip.AddrPort{}, ErrHeader
 	}
 	data := make([]byte, n)
 	if _, err := io.ReadFull(r, data); err != nil {
 		return netip.AddrPort{}, ErrHeader
 	}
-	switch {
-	case cmd == cmdLocal:
-		// The format tells receivers to ignore the family and addresses of a LOCAL header.
+	if cmd == cmdLocal {
 		return netip.AddrPort{}, nil
-	case cmd != cmdProxy || fam&0x0F != protoStream:
-		return netip.AddrPort{}, ErrHeader
-	case fam>>4 == famInet && n >= inetLen:
-		return source(data[:4], data[8:]), nil
-	case fam>>4 == famInet6 && n >= inet6Len:
-		return source(data[:16], data[32:]), nil
 	}
-	return netip.AddrPort{}, ErrHeader
+	return source(data[:addrLen], data[2*addrLen:]), nil
 }
 
 // source makes the source address and port from the address bytes and the two port fields,

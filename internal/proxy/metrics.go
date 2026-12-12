@@ -41,6 +41,7 @@ type counters struct {
 	conns             *metrics.Counter
 	connsRefused      *metrics.Counter
 	handshakeFailures *metrics.Counter
+	proxyHeaderFails  *metrics.Counter
 	headFailures      *metrics.Counter
 	httpRequests      *metrics.Counter
 	panics            *metrics.Counter
@@ -57,6 +58,7 @@ func newCounters(r *metrics.Registry) *counters {
 		conns:             r.Counter("relay_connections_total", "Connections accepted."),
 		connsRefused:      r.Counter("relay_connections_refused_total", "Connections closed at accept because the server was full."),
 		handshakeFailures: r.Counter("relay_tls_handshake_failures_total", "TLS handshakes that failed or timed out."),
+		proxyHeaderFails:  r.Counter("relay_proxy_header_failures_total", "Connections from a trusted router without a valid PROXY v2 header."),
 		headFailures:      r.Counter("relay_request_head_failures_total", "Connections closed before a full request head arrived."),
 		httpRequests:      r.Counter("relay_http_requests_total", "Plain HTTP requests (not CONNECT) received."),
 		panics:            r.Counter("relay_panics_total", "Panics recovered in connection handlers."),
