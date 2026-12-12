@@ -220,6 +220,12 @@ expect some misuse and the abuse reports that follow, and should keep the limits
   image host sees the same address for all your mail, and that address is yours alone. It hides
   your home network and your movements, not that the fetches belong together. A relay shared
   by many people hides you in the crowd, and asks you to trust its operator.
+- **A trusted TLS router can claim any client address.** With `RELAY_PROXY_PROTOCOL_FROM` the
+  relay takes each client's address from a header that the router sends. The router, or anything
+  else that connects from its address, can put any address there, to escape the limits per
+  client or to use up another client's. The router cannot read the tunnels, because it forwards
+  TLS without decrypting it, but it sees client addresses and timing as the relay does. Trust
+  only a router you run, and keep the relay's port closed to everything else.
 - **DNS.** The relay looks up image host names with its own resolver. The resolver sees the
   names, coming from the relay, not from you.
 - **Blocking.** Image hosts can block or slow a relay's address. Images then keep their

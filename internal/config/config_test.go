@@ -137,6 +137,7 @@ func TestEveryVariable(t *testing.T) {
 	}
 	got := mustLoad(t, env{
 		"RELAY_LISTEN_ADDR":                      " [::1]:8443 ",
+		"RELAY_PROXY_PROTOCOL_FROM":              "127.0.0.1, 172.17.0.1/16, ::ffff:192.0.2.1",
 		"RELAY_PUBLIC_NAME":                      "relay.example.com",
 		"RELAY_TLS_CERT_FILE":                    "/etc/otus-relay/tls.crt",
 		"RELAY_TLS_KEY_FILE":                     "/etc/otus-relay/tls.key",
@@ -178,6 +179,7 @@ func TestEveryVariable(t *testing.T) {
 	})
 	want := &Config{
 		ListenAddr:                   "[::1]:8443",
+		ProxyProtocolFrom:            prefixes(t, "127.0.0.1/32", "172.17.0.0/16", "192.0.2.1/32"),
 		PublicName:                   "relay.example.com",
 		TLSCertFile:                  "/etc/otus-relay/tls.crt",
 		TLSKeyFile:                   "/etc/otus-relay/tls.key",
@@ -529,6 +531,14 @@ func TestInvalid(t *testing.T) {
 		{"self addr is a name", base.with("RELAY_SELF_ADDRS", "relay.example.com"), "RELAY_SELF_ADDRS", "entry 1"},
 		{"self addr with a zone", base.with("RELAY_SELF_ADDRS", "fe80::1%eth0"), "RELAY_SELF_ADDRS", "entry 1"},
 		{"second self addr is bad", base.with("RELAY_SELF_ADDRS", "203.0.113.7,203.0.113"), "RELAY_SELF_ADDRS", "entry 2"},
+		{"proxy protocol from a name", base.with("RELAY_PROXY_PROTOCOL_FROM", "caddy"), "RELAY_PROXY_PROTOCOL_FROM", "entry 1"},
+		{"proxy protocol from everyone", base.with("RELAY_PROXY_PROTOCOL_FROM", "127.0.0.1,0.0.0.0/0"), "RELAY_PROXY_PROTOCOL_FROM", "wider than"},
+		{"proxy protocol from every IPv6 address", base.with("RELAY_PROXY_PROTOCOL_FROM", "::/0"), "RELAY_PROXY_PROTOCOL_FROM", "wider than"},
+		{"proxy protocol from every mapped address", base.with("RELAY_PROXY_PROTOCOL_FROM", "::ffff:0.0.0.0/96"), "RELAY_PROXY_PROTOCOL_FROM", "wider than"},
+		{"proxy protocol from two halves of everyone", base.with("RELAY_PROXY_PROTOCOL_FROM", "0.0.0.0/1,128.0.0.0/1"), "RELAY_PROXY_PROTOCOL_FROM", "wider than /8"},
+		{"proxy protocol from a wide IPv6 prefix", base.with("RELAY_PROXY_PROTOCOL_FROM", "2001:db8::/15"), "RELAY_PROXY_PROTOCOL_FROM", "wider than /16"},
+		{"proxy protocol from IPv6 link-local", base.with("RELAY_PROXY_PROTOCOL_FROM", "fe80::/64"), "RELAY_PROXY_PROTOCOL_FROM", "link-local"},
+		{"proxy protocol from IPv4 link-local", base.with("RELAY_PROXY_PROTOCOL_FROM", "169.254.0.1"), "RELAY_PROXY_PROTOCOL_FROM", "link-local"},
 		{"deny CIDR with too many bits", base.with("RELAY_DENY_CIDRS", "10.0.0.0/33"), "RELAY_DENY_CIDRS", "entry 1"},
 		{"deny CIDR list with a stray comma", base.with("RELAY_DENY_CIDRS", "10.0.0.0/8,,192.0.2.0/24"), "RELAY_DENY_CIDRS", "entry 2 is empty"},
 		{"deny CIDR separated by spaces", base.with("RELAY_DENY_CIDRS", "10.0.0.0/8 192.0.2.0/24"), "RELAY_DENY_CIDRS", "entry 1"},
@@ -1016,7 +1026,7 @@ func TestMirrorFromEnv(t *testing.T) {
 }
 
 func TestHealthFromEnv(t *testing.T) {
-	// Only the three variables the probe needs are read: a tokens file that only the service can
+	// Only the four variables the probe needs are read: a tokens file that only the service can
 	// read, or any other bad setting, does not stop it.
 	var asked []string
 	getenv := func(e env) func(string) string {
@@ -1026,21 +1036,24 @@ func TestHealthFromEnv(t *testing.T) {
 		}
 	}
 	h, err := HealthFromEnv(getenv(env{"RELAY_AUTH": "static", "RELAY_STATIC_TOKENS_FILE": "/nowhere"}))
-	if want := (HealthSettings{ListenAddr: ":443"}); err != nil || h != want {
+	if want := (HealthSettings{ListenAddr: ":443"}); err != nil || !reflect.DeepEqual(h, want) {
 		t.Errorf("defaults: %+v, %v", h, err)
 	}
-	h, err = HealthFromEnv(getenv(env{"RELAY_LISTEN_ADDR": "127.0.0.1:8080", "RELAY_PUBLIC_NAME": "Relay.Example.com.", "RELAY_UNSAFE_PLAINTEXT": "true"}))
-	if want := (HealthSettings{ListenAddr: "127.0.0.1:8080", PublicName: "relay.example.com", UnsafePlaintext: true}); err != nil || h != want {
+	h, err = HealthFromEnv(getenv(env{"RELAY_LISTEN_ADDR": "127.0.0.1:8080", "RELAY_PROXY_PROTOCOL_FROM": "127.0.0.0/8", "RELAY_PUBLIC_NAME": "Relay.Example.com.", "RELAY_UNSAFE_PLAINTEXT": "true"}))
+	want := HealthSettings{ListenAddr: "127.0.0.1:8080", ProxyProtocolFrom: prefixes(t, "127.0.0.0/8"), PublicName: "relay.example.com", UnsafePlaintext: true}
+	if err != nil || !reflect.DeepEqual(h, want) {
 		t.Errorf("set: %+v, %v", h, err)
 	}
 	for _, n := range asked {
-		if n != "RELAY_LISTEN_ADDR" && n != "RELAY_PUBLIC_NAME" && n != "RELAY_UNSAFE_PLAINTEXT" {
+		if !slices.Contains([]string{"RELAY_LISTEN_ADDR", "RELAY_PROXY_PROTOCOL_FROM", "RELAY_PUBLIC_NAME", "RELAY_UNSAFE_PLAINTEXT"}, n) {
 			t.Errorf("HealthFromEnv read %s", n)
 		}
 	}
-	_, err = HealthFromEnv(env{"RELAY_LISTEN_ADDR": "nowhere", "RELAY_UNSAFE_PLAINTEXT": "maybe"}.getenv)
-	if err == nil || !strings.Contains(err.Error(), "RELAY_LISTEN_ADDR: ") || !strings.Contains(err.Error(), "RELAY_UNSAFE_PLAINTEXT: ") {
-		t.Errorf("bad values: %v", err)
+	_, err = HealthFromEnv(env{"RELAY_LISTEN_ADDR": "nowhere", "RELAY_PROXY_PROTOCOL_FROM": "0.0.0.0/0", "RELAY_UNSAFE_PLAINTEXT": "maybe"}.getenv)
+	for _, v := range []string{"RELAY_LISTEN_ADDR: ", "RELAY_PROXY_PROTOCOL_FROM: ", "RELAY_UNSAFE_PLAINTEXT: "} {
+		if err == nil || !strings.Contains(err.Error(), v) {
+			t.Errorf("bad values: %v, want a problem with %s", err, v)
+		}
 	}
 }
 

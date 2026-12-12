@@ -114,6 +114,10 @@ const (
 type Config struct {
 	// ListenAddr is the host:port of the main listener (RELAY_LISTEN_ADDR).
 	ListenAddr string
+	// ProxyProtocolFrom lists the peers whose connections start with a PROXY protocol v2 header
+	// (RELAY_PROXY_PROTOCOL_FROM). Empty means none. Prefixes are masked and unmapped, and none
+	// is a /0.
+	ProxyProtocolFrom []netip.Prefix
 	// PublicName is the relay's DNS name, lower case, or empty (RELAY_PUBLIC_NAME).
 	PublicName string
 
@@ -221,6 +225,7 @@ func Load(getenv func(string) string) (*Config, error) {
 	c := &Config{}
 
 	c.ListenAddr = l.listenAddr("RELAY_LISTEN_ADDR", ":443")
+	c.ProxyProtocolFrom = l.proxyProtocolFrom()
 	c.PublicName = l.dnsName("RELAY_PUBLIC_NAME")
 
 	c.TLSCertFile = l.str("RELAY_TLS_CERT_FILE", "")
@@ -344,22 +349,24 @@ func MirrorFromEnv(getenv func(string) string) (MirrorSettings, error) {
 
 // HealthSettings are the settings `otus-relay healthcheck` needs.
 type HealthSettings struct {
-	ListenAddr      string
-	PublicName      string
-	UnsafePlaintext bool
+	ListenAddr        string
+	ProxyProtocolFrom []netip.Prefix
+	PublicName        string
+	UnsafePlaintext   bool
 }
 
-// HealthFromEnv reads RELAY_LISTEN_ADDR, RELAY_PUBLIC_NAME and RELAY_UNSAFE_PLAINTEXT with
-// getenv and no other variable, with the defaults and rules of Load. `otus-relay healthcheck`
+// HealthFromEnv reads RELAY_LISTEN_ADDR, RELAY_PROXY_PROTOCOL_FROM, RELAY_PUBLIC_NAME and
+// RELAY_UNSAFE_PLAINTEXT with getenv and no other variable, with the defaults and rules of Load. `otus-relay healthcheck`
 // uses it instead of Load, so the probe works where the relay's other settings cannot be read,
 // such as in a transient systemd unit without the service's credentials. The error joins one
 // *Error per bad variable.
 func HealthFromEnv(getenv func(string) string) (HealthSettings, error) {
 	l := &loader{getenv: getenv, bad: map[string]bool{}}
 	h := HealthSettings{
-		ListenAddr:      l.listenAddr("RELAY_LISTEN_ADDR", ":443"),
-		PublicName:      l.dnsName("RELAY_PUBLIC_NAME"),
-		UnsafePlaintext: l.boolean("RELAY_UNSAFE_PLAINTEXT"),
+		ListenAddr:        l.listenAddr("RELAY_LISTEN_ADDR", ":443"),
+		ProxyProtocolFrom: l.proxyProtocolFrom(),
+		PublicName:        l.dnsName("RELAY_PUBLIC_NAME"),
+		UnsafePlaintext:   l.boolean("RELAY_UNSAFE_PLAINTEXT"),
 	}
 	if len(l.errs) > 0 {
 		return HealthSettings{}, errors.Join(l.errs...)
@@ -846,6 +853,34 @@ func (l *loader) prefixes(name string) []netip.Prefix {
 		}
 		if !slices.Contains(out, pfx) {
 			out = append(out, pfx)
+		}
+	}
+	return out
+}
+
+// proxyProtocolFrom reads RELAY_PROXY_PROTOCOL_FROM. A trusted peer may claim any client address,
+// to escape its own limits or to use up someone else's, so the list must name routers, not
+// networks: a prefix wider than /8 for IPv4 or /16 for IPv6 is refused, which also stops /0 split
+// into halves. Link-local prefixes are refused because a peer's link-local address carries a
+// zone and would never match them.
+func (l *loader) proxyProtocolFrom() []netip.Prefix {
+	const name = "RELAY_PROXY_PROTOCOL_FROM"
+	out := l.prefixes(name)
+	for _, p := range out {
+		minBits := 16
+		if p.Addr().Is4() {
+			minBits = 8
+		}
+		switch {
+		case p.Bits() < minBits:
+			l.fail(name, "%s is wider than /%d and trusts too many addresses: any of them could "+
+				"claim any client address and escape its limits. List the addresses of your TLS "+
+				"router only", echo(p.String()), minBits)
+			return nil
+		case p.Addr().IsLinkLocalUnicast():
+			l.fail(name, "%s is link-local. A router that connects from a link-local address "+
+				"never matches it; list the router's other address", echo(p.String()))
+			return nil
 		}
 	}
 	return out

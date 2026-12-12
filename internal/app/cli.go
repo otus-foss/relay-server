@@ -18,6 +18,7 @@ import (
 
 	"github.com/otus-foss/relay-server/internal/config"
 	"github.com/otus-foss/relay-server/internal/privacypass"
+	"github.com/otus-foss/relay-server/internal/proxyproto"
 )
 
 // Exit codes of the otus-relay command.
@@ -38,7 +39,8 @@ environment variables; docs/configuration.md lists them.
 Commands:
   serve          Run the relay. The default when no command is given.
   healthcheck    Ask the relay running on this machine for /healthz. Reads only
-                 RELAY_LISTEN_ADDR, RELAY_PUBLIC_NAME and RELAY_UNSAFE_PLAINTEXT.
+                 RELAY_LISTEN_ADDR, RELAY_PROXY_PROTOCOL_FROM, RELAY_PUBLIC_NAME and
+                 RELAY_UNSAFE_PLAINTEXT.
                  Exit status 0 when it answers 200, else 1.
   keys mirror    Print the key mirror document (Privacy Pass): the file the relay keeps in
                  RELAY_KEY_DIR, or, without it, one computed from the keys there with
@@ -184,7 +186,8 @@ func checkHealth(ctx context.Context, h config.HealthSettings) error {
 		return err
 	}
 	tr := &http.Transport{
-		Proxy: nil, // never through an HTTP(S)_PROXY from the environment
+		Proxy:       nil, // never through an HTTP(S)_PROXY from the environment
+		DialContext: dialHealth(h.ProxyProtocolFrom),
 		TLSClientConfig: &tls.Config{
 			ServerName:         h.PublicName,
 			InsecureSkipVerify: true, //nolint:gosec // liveness probe of the relay's own local listener, see above
@@ -209,6 +212,28 @@ func checkHealth(ctx context.Context, h config.HealthSettings) error {
 		return fmt.Errorf("%s answered %d", HealthPath, res.StatusCode)
 	}
 	return nil
+}
+
+// dialHealth connects to the relay. When the relay expects a PROXY header from the address the
+// probe connects from, as when a TLS router on the same machine is trusted through loopback, the
+// probe sends a LOCAL header first: without one the relay would close the connection.
+func dialHealth(trusted []netip.Prefix) func(context.Context, string, string) (net.Conn, error) {
+	var d net.Dialer
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := d.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		local, ok := c.LocalAddr().(*net.TCPAddr)
+		if !ok || !proxyproto.Trusts(trusted, local.AddrPort().Addr()) {
+			return c, nil
+		}
+		if _, err := c.Write(proxyproto.LocalHeader); err != nil {
+			_ = c.Close()
+			return nil, err
+		}
+		return c, nil
+	}
 }
 
 // keysMirror prints the key mirror document: the file the relay keeps in RELAY_KEY_DIR, which it

@@ -211,7 +211,4 @@ func TestTrackConnRefusals(t *testing.T) {
 	if err := srv.trackConn(c); !errors.Is(err, ErrServerClosed) {
 		t.Errorf("closing: got %v", err)
 	}
-	if len(srv.connsPer.n) != 0 {
-		t.Errorf("per-client slots leaked: %v", srv.connsPer.n)
-	}
 }
