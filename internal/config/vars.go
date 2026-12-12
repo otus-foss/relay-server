@@ -8,6 +8,7 @@ import (
 // Vars lists every variable Load reads, in the order docs/configuration.md describes them.
 var Vars = []string{
 	"RELAY_LISTEN_ADDR",
+	"RELAY_PROXY_PROTOCOL_FROM",
 	"RELAY_PUBLIC_NAME",
 	"RELAY_TLS_CERT_FILE",
 	"RELAY_TLS_KEY_FILE",

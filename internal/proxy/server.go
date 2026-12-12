@@ -310,25 +310,19 @@ func (s *Server) trackListener(l net.Listener, add bool) bool {
 	return true
 }
 
-// errConnLimit means a connection was refused at accept because of MaxConns or PerClientConns.
+// errConnLimit means a connection was refused at accept because of MaxConns.
 var errConnLimit = errors.New("proxy: connection limit")
 
 // trackConn registers c and adds it to the wait group, under the same lock Shutdown uses to set
-// closing, so no Add can race with Shutdown's Wait. It returns errConnLimit when a connection
-// limit is full and ErrServerClosed when the server is closing.
+// closing, so no Add can race with Shutdown's Wait. It returns errConnLimit when MaxConns is full
+// and ErrServerClosed when the server is closing. PerClientConns is checked later, in serveConn.
 func (s *Server) trackConn(c net.Conn) error {
-	key := s.clientKey(c)
-	if !s.connsPer.acquire(key) {
-		return errConnLimit
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
 	case s.closing:
-		s.connsPer.release(key)
 		return ErrServerClosed
 	case len(s.conns) >= s.cfg.MaxConns:
-		s.connsPer.release(key)
 		return errConnLimit
 	}
 	s.conns[c] = struct{}{}
@@ -340,7 +334,6 @@ func (s *Server) untrackConn(c net.Conn) {
 	s.mu.Lock()
 	delete(s.conns, c)
 	s.mu.Unlock()
-	s.connsPer.release(s.clientKey(c))
 }
 
 // recoverPanic stops a panic from taking down the relay. It logs a fixed message only: the panic
@@ -357,6 +350,14 @@ func (s *Server) serveConn(c net.Conn) {
 	defer s.untrackConn(c)
 	defer func() { _ = c.Close() }()
 	defer s.recoverPanic()
+	// The client is counted here and not in the accept loop: behind a PROXY protocol listener,
+	// RemoteAddr waits for the header, and one slow peer must not hold up every other.
+	key := s.clientKey(c)
+	if !s.connsPer.acquire(key) {
+		s.m.connsRefused.Inc()
+		return
+	}
+	defer s.connsPer.release(key)
 	s.m.conns.Inc()
 
 	if tc, ok := c.(*tls.Conn); ok {

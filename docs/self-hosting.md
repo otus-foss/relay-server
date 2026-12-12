@@ -14,9 +14,11 @@ that.
 - Outgoing TCP port 443 to anywhere, and DNS.
 - Docker with Compose, or systemd.
 
-Expose the relay directly. Do not put an HTTP reverse proxy, a CDN or a TLS-terminating load
-balancer in front of it. The app expects the relay itself to answer TLS and `CONNECT`, and the
-relay counts its limits per client address, so it has to see the real one.
+Expose the relay directly, or through a TLS router that forwards its connections without
+decrypting them, as in [Behind a TLS router on port 443](#behind-a-tls-router-on-port-443). Do
+not put an HTTP reverse proxy, a CDN or a TLS-terminating load balancer in front of it. The app
+expects the relay itself to answer TLS and `CONNECT`, and the relay counts its limits per client
+address, so it has to see the real one.
 
 ## Quick start with Docker Compose
 
@@ -147,6 +149,66 @@ relay's user must be able to read them:
 
 The relay reads the files once, at startup. Restart it after you renew them, for example from
 a certbot deploy hook: `systemctl restart otus-relay` or `docker compose restart relay`.
+
+## Behind a TLS router on port 443
+
+If another server already owns port 443, such as Caddy for your websites, it can hand the
+relay's connections over by name. This is the only kind of proxy that works in front of the
+relay. The router reads the server name from the start of the TLS handshake and forwards the
+connection with its bytes unchanged. It must not terminate TLS: the relay answers TLS itself.
+
+The router also has to tell the relay who the client is. Otherwise every connection comes from
+the router's address, and all clients share one limit. The router does this with a PROXY
+protocol v2 header at the start of each connection, and the relay reads it from the addresses in
+`RELAY_PROXY_PROTOCOL_FROM`.
+
+With Caddy you need the [layer4 app](https://github.com/mholt/caddy-l4), built in with
+`xcaddy build --with github.com/mholt/caddy-l4`. Use it as a listener wrapper, so Caddy keeps
+serving your websites on the same port. Connections for the relay's name go to the relay, and
+all others go on to Caddy's own `tls`:
+
+```
+{
+	servers :443 {
+		listener_wrappers {
+			layer4 {
+				@relay tls sni relay.example.com
+				route @relay {
+					proxy {
+						proxy_protocol v2
+						upstream 127.0.0.1:8443
+					}
+				}
+			}
+			tls
+		}
+	}
+}
+```
+
+Then let the relay listen where the router connects, and trust the router's address:
+
+- **systemd.** Set `RELAY_LISTEN_ADDR=127.0.0.1:8443` and `RELAY_PROXY_PROTOCOL_FROM=127.0.0.1`.
+- **Docker.** Publish the port on loopback only, `127.0.0.1:8443:443` instead of `443:443`.
+  The relay does not see the connection come from `127.0.0.1`. Docker forwards it from the
+  gateway of the container's network, so trust that address. Find it with
+  `docker network inspect <project>_default --format '{{(index .IPAM.Config 0).Gateway}}'`,
+  where `<project>` is the name of the folder that holds the compose file, then set
+  `RELAY_PROXY_PROTOCOL_FROM` to it, such as `172.18.0.1`. The gateway can change when the
+  network is made again. To keep it, give the network a fixed subnet in the compose file.
+
+Trust the router and nothing else. Whatever connects from a trusted address can name any
+client address in its header, to escape its limits or to use up someone else's. Keep the
+relay's port closed to everything but the router, as the loopback addresses above do. The
+relay refuses a list that trusts every address.
+
+Everything else stays as it is. ACME works: the router forwards the certificate authority's
+check like any other connection to the name. `RELAY_SELF_ADDRS` still names the server's public
+addresses. `otus-relay healthcheck` sends a header of its own when the relay would expect one
+from the address it connects from.
+
+The router sees each client's address and when it connects, as the relay does. Make sure it
+does not log the connections it forwards, for the same reason as the firewall logs below.
 
 ## DNS and firewall
 
@@ -330,7 +392,7 @@ addresses, destination hosts, tokens and per-tunnel records out of its logs.
 ## Commands
 
 `otus-relay` with no arguments runs the relay. `healthcheck` reads only `RELAY_LISTEN_ADDR`,
-`RELAY_PUBLIC_NAME` and `RELAY_UNSAFE_PLAINTEXT`; run it with the relay's environment
+`RELAY_PROXY_PROTOCOL_FROM`, `RELAY_PUBLIC_NAME` and `RELAY_UNSAFE_PLAINTEXT`; run it with the relay's environment
 (`docker compose exec relay ...`, or `systemd-run` as in
 [Check that it works](#check-that-it-works)) so they match. `keys mirror` reads only
 `RELAY_KEY_DIR`, `RELAY_KEY_ROTATION` and `RELAY_BATCH_MAX`, as
@@ -463,10 +525,12 @@ curl --silent --show-error https://relay.example.com/healthz
 prints `ok` when the relay accepts tunnels.
 
 On the server itself, `otus-relay healthcheck` asks the running relay the same question and
-exits with status 0 when it answers. It reads only `RELAY_LISTEN_ADDR`, `RELAY_PUBLIC_NAME` and
-`RELAY_UNSAFE_PLAINTEXT`. It connects to the port of `RELAY_LISTEN_ADDR` on 127.0.0.1 (on `::1`
-for `[::]`, or on the listen address, if that is a single address) and does
-not check the certificate, so it also works before an ACME certificate is trusted. The container
+exits with status 0 when it answers. It reads only `RELAY_LISTEN_ADDR`,
+`RELAY_PROXY_PROTOCOL_FROM`, `RELAY_PUBLIC_NAME` and `RELAY_UNSAFE_PLAINTEXT`. It connects to the
+port of `RELAY_LISTEN_ADDR` on 127.0.0.1 (on `::1` for `[::]`, or on the listen address, if that
+is a single address) and does not check the certificate, so it also works before an ACME
+certificate is trusted. If the address it connects from is in `RELAY_PROXY_PROTOCOL_FROM`, it
+first sends a PROXY header that says so, which keeps the relay from closing the connection. The container
 image runs it as its Docker `HEALTHCHECK`; `docker compose ps` shows the result. Under systemd:
 
 ```sh

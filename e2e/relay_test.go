@@ -3,11 +3,14 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"testing"
@@ -430,6 +433,44 @@ func TestPerClientTunnelLimit(t *testing.T) {
 	_ = open[1].Close()
 }
 
+// proxyHeader is a PROXY protocol v2 header for a TCP connection over IPv4 from src.
+func proxyHeader(src netip.AddrPort) []byte {
+	b := []byte{0x0D, 0x0A, 0x0D, 0x0A, 0x00, 0x0D, 0x0A, 0x51, 0x55, 0x49, 0x54, 0x0A, 0x21, 0x11, 0, 12}
+	b = append(b, src.Addr().AsSlice()...)
+	b = append(b, 203, 0, 113, 1)
+	b = binary.BigEndian.AppendUint16(b, src.Port())
+	return binary.BigEndian.AppendUint16(b, 443)
+}
+
+// TestProxyProtocol runs the relay behind a TLS router on loopback: the tunnel limit counts the
+// clients the headers name, not the router.
+func TestProxyProtocol(t *testing.T) {
+	t.Parallel()
+	up := newUpstream(t)
+	r := startRelay(t, with(allowLoopback, "RELAY_AUTH", "static", "RELAY_STATIC_TOKENS", staticToken,
+		"RELAY_MAX_TUNNELS_PER_CLIENT", "1", "RELAY_PROXY_PROTOCOL_FROM", "127.0.0.1"), up.port)
+	authz := client.BearerAuthorization(staticToken)
+	alice := proxyHeader(netip.MustParseAddrPort("198.51.100.7:50000"))
+	bob := proxyHeader(netip.MustParseAddrPort("198.51.100.8:50000"))
+
+	if res := r.rawConnectAfter(t, alice, upstreamTarget, authz); res.StatusCode != http.StatusOK {
+		t.Fatalf("first tunnel of one client: status %d, want 200", res.StatusCode)
+	}
+	if res := r.rawConnectAfter(t, alice, upstreamTarget, authz); res.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("second tunnel of one client: status %d, want 429", res.StatusCode)
+	}
+	if res := r.rawConnectAfter(t, bob, upstreamTarget, authz); res.StatusCode != http.StatusOK {
+		t.Fatalf("tunnel of another client: status %d, want 200", res.StatusCode)
+	}
+
+	// The router itself must send a header: without one the relay closes the connection.
+	conn, err := tls.Dial("tcp", r.addr, &tls.Config{RootCAs: r.pool, ServerName: relayName, MinVersion: tls.VersionTLS12})
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("TLS without a header from a trusted peer succeeded")
+	}
+}
+
 func TestHealthAndMetrics(t *testing.T) {
 	t.Parallel()
 	up := newUpstream(t)
@@ -519,6 +560,9 @@ func TestHealthcheckCommand(t *testing.T) {
 		env  map[string]string
 	}{
 		{"tls", map[string]string{"RELAY_AUTH": "static", "RELAY_STATIC_TOKENS": staticToken}},
+		{"tls behind a router on loopback", map[string]string{
+			"RELAY_AUTH": "static", "RELAY_STATIC_TOKENS": staticToken, "RELAY_PROXY_PROTOCOL_FROM": "127.0.0.0/8",
+		}},
 		{"plaintext", map[string]string{
 			"RELAY_AUTH": "none", "RELAY_ALLOW_UNAUTHENTICATED": "true", "RELAY_UNSAFE_PLAINTEXT": "true",
 			"RELAY_TLS_CERT_FILE": "", "RELAY_TLS_KEY_FILE": "", "RELAY_LOG": "off",

@@ -106,7 +106,7 @@ func TestBadConfigIsReported(t *testing.T) {
 		}
 	}
 
-	// healthcheck reads only its three settings: the bad ones above, and a tokens file it cannot
+	// healthcheck reads only its four settings: the bad ones above, and a tokens file it cannot
 	// read, do not matter. Nothing listens on port 1, so the probe itself fails.
 	env["RELAY_STATIC_TOKENS_FILE"] = filepath.Join(t.TempDir(), "unreadable")
 	env["RELAY_LISTEN_ADDR"] = "127.0.0.1:1"

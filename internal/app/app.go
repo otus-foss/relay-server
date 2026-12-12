@@ -34,6 +34,7 @@ import (
 	"github.com/otus-foss/relay-server/internal/netguard"
 	"github.com/otus-foss/relay-server/internal/privacypass"
 	"github.com/otus-foss/relay-server/internal/proxy"
+	"github.com/otus-foss/relay-server/internal/proxyproto"
 )
 
 const (
@@ -187,6 +188,10 @@ func start(ctx context.Context, cfg *config.Config, logger *slog.Logger, reg *me
 	}
 	cleanup = append(cleanup, func() { _ = ln.Close() })
 	r.addrs.Main = ln.Addr()
+	// The header comes before TLS, so the PROXY protocol listener goes under the TLS one.
+	if len(cfg.ProxyProtocolFrom) > 0 {
+		ln = proxyproto.NewListener(ln, cfg.ProxyProtocolFrom)
+	}
 	if tlsCfg != nil {
 		ln = tls.NewListener(ln, tlsCfg)
 	}

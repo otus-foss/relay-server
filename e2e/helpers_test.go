@@ -430,12 +430,25 @@ type connectResult struct {
 // rawConnect sends one CONNECT for target over TLS and returns the relay's response head.
 func (r *relay) rawConnect(t *testing.T, target, authorization string) connectResult {
 	t.Helper()
-	conn, err := tls.Dial("tcp", r.addr, &tls.Config{RootCAs: r.pool, ServerName: relayName, MinVersion: tls.VersionTLS12})
+	return r.rawConnectAfter(t, nil, target, authorization)
+}
+
+// rawConnectAfter is rawConnect with bytes sent before TLS, such as a PROXY protocol header.
+func (r *relay) rawConnectAfter(t *testing.T, before []byte, target, authorization string) connectResult {
+	t.Helper()
+	raw, err := net.Dial("tcp", r.addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = conn.Close() })
-	_ = conn.SetDeadline(time.Now().Add(testTimeout))
+	t.Cleanup(func() { _ = raw.Close() })
+	_ = raw.SetDeadline(time.Now().Add(testTimeout))
+	if _, err := raw.Write(before); err != nil {
+		t.Fatal(err)
+	}
+	conn := tls.Client(raw, &tls.Config{RootCAs: r.pool, ServerName: relayName, MinVersion: tls.VersionTLS12})
+	if err := conn.Handshake(); err != nil {
+		t.Fatalf("TLS handshake: %v", err)
+	}
 	var b strings.Builder
 	b.WriteString("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n")
 	if authorization != "" {
